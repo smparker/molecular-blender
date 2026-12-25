@@ -53,7 +53,7 @@ class PaletteElementStyler(object):
     bond_color = (0.9, 0.9, 0.9, 1.0)
     ring_color = (0.137, 0.523, 0.120, 1.0)
     charge_minus_color = (1.0, 0.0, 0.0, 1.0)
-    charge_plus_color = (1.0, 0.0, 0.0, 1.0)
+    charge_plus_color = (0.0, 0.0, 1.0, 1.0)
     iso_minus_color = (0.023153, 0.527115, 0.102242, 1.0)
     iso_plus_color = (0.40724, 0.088656, 1.0, 1.0)
 
@@ -235,6 +235,7 @@ class DefaultElementStyler(PaletteElementStyler):
     def __init__(self):
         """Construct empty colorizer"""
         self.palette = {
+            'q': (1.000, 0.078, 0.576),  # dummy atom
             'h': (1.000, 1.000, 1.000),
             'he': (0.851, 1.000, 1.000),
             'li': (0.800, 0.502, 1.000),
@@ -343,7 +344,16 @@ class DefaultElementStyler(PaletteElementStyler):
             'sg': (0.851, 0.000, 0.271),
             'bh': (0.878, 0.000, 0.220),
             'hs': (0.902, 0.000, 0.180),
-            'mt': (0.922, 0.000, 0.149)
+            'mt': (0.922, 0.000, 0.149),
+            'ds': (0.922, 0.000, 0.149),
+            'rg': (0.922, 0.000, 0.149),
+            'cn': (0.922, 0.000, 0.149),
+            'nh': (0.922, 0.000, 0.149),
+            'fl': (0.922, 0.000, 0.149),
+            'mc': (0.922, 0.000, 0.149),
+            'lv': (0.922, 0.000, 0.149),
+            'ts': (0.922, 0.000, 0.149),
+            'og': (0.922, 0.000, 0.149)
         }
 
 VMD_COLORS = {
@@ -410,6 +420,7 @@ class VMDElementStyler(PaletteElementStyler):
             "cf": VMD_COLORS["ochre"],
             "cl": VMD_COLORS["ochre"],
             "cm": VMD_COLORS["ochre"],
+            "cn": VMD_COLORS["ochre"],
             "co": VMD_COLORS["ochre"],
             "cr": VMD_COLORS["ochre"],
             "cs": VMD_COLORS["ochre"],
@@ -422,6 +433,7 @@ class VMDElementStyler(PaletteElementStyler):
             "eu": VMD_COLORS["ochre"],
             "f": VMD_COLORS["ochre"],
             "fe": VMD_COLORS["ochre"],
+            "fl": VMD_COLORS["ochre"],
             "fm": VMD_COLORS["ochre"],
             "fr": VMD_COLORS["ochre"],
             "ga": VMD_COLORS["ochre"],
@@ -442,6 +454,8 @@ class VMDElementStyler(PaletteElementStyler):
             "li": VMD_COLORS["ochre"],
             "lr": VMD_COLORS["ochre"],
             "lu": VMD_COLORS["ochre"],
+            "lv": VMD_COLORS["ochre"],
+            "mc": VMD_COLORS["ochre"],
             "md": VMD_COLORS["ochre"],
             "mg": VMD_COLORS["ochre"],
             "mn": VMD_COLORS["ochre"],
@@ -452,10 +466,12 @@ class VMDElementStyler(PaletteElementStyler):
             "nb": VMD_COLORS["ochre"],
             "nd": VMD_COLORS["ochre"],
             "ne": VMD_COLORS["ochre"],
+            "nh": VMD_COLORS["ochre"],
             "ni": VMD_COLORS["ochre"],
             "no": VMD_COLORS["ochre"],
             "np": VMD_COLORS["ochre"],
             "o": VMD_COLORS["red"],
+            "og": VMD_COLORS["ochre"],
             "os": VMD_COLORS["ochre"],
             "p": VMD_COLORS["tan"],
             "pa": VMD_COLORS["ochre"],
@@ -466,6 +482,7 @@ class VMDElementStyler(PaletteElementStyler):
             "pr": VMD_COLORS["ochre"],
             "pt": VMD_COLORS["ochre"],
             "pu": VMD_COLORS["ochre"],
+            "q": VMD_COLORS["purple"],
             "ra": VMD_COLORS["ochre"],
             "rb": VMD_COLORS["ochre"],
             "re": VMD_COLORS["ochre"],
@@ -491,6 +508,7 @@ class VMDElementStyler(PaletteElementStyler):
             "ti": VMD_COLORS["ochre"],
             "tl": VMD_COLORS["ochre"],
             "tm": VMD_COLORS["ochre"],
+            "ts": VMD_COLORS["ochre"],
             "u": VMD_COLORS["ochre"],
             "v": VMD_COLORS["ochre"],
             "w": VMD_COLORS["ochre"],

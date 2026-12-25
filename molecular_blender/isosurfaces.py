@@ -28,9 +28,11 @@ information. For the meat of the isosurface construction,
 see marching_cube.py
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from itertools import product
 import numpy as np
 import math
+import os
 
 from .scalar_fields import CubeField, ScalarField
 from .constants import ang2bohr, bohr2ang
@@ -42,23 +44,46 @@ marching_cube_outline = marching_cube.marching_cube_outline
 
 DTYPE = np.float32
 
+def contour_triangles(data, isovalues):
+    """Mesh each level in grid coordinates, with normals facing out of its lobe.
+
+    Marching cubes winds every face toward larger values. That already faces out of
+    a negative lobe, but into a positive one.
+    """
+    contours = []
+    for level, triangles in zip(isovalues, marching_cube_box(data, isovalues)):
+        triangles = np.asarray(triangles).reshape(-1, 3, 3)
+        contours.append(triangles[:, ::-1] if level >= 0 else triangles)
+    return contours
+
+
 def transform_triangles(triangles, origin, axes):
     """Transforms and translates set of triangles to match input origin/axes"""
     if not len(triangles):
-        return []
+        return _joined([])
     coords = np.array(triangles, dtype=DTYPE)
-    out = np.dot(coords, axes) + origin
+    out = (np.dot(coords, axes) + origin).astype(DTYPE)
     if np.linalg.det(axes) < 0:
         # A left-handed grid reflects the mesh. Preserve the field's normal.
         out = out[:, ::-1, :]
-    return [ out[i,:] for i in range(out.shape[0]) ]
+    return out
+
+
+def _winding(axes):
+    """Step through the corners of (n, 3, 3) triangles that keeps their normals on these axes."""
+    return -1 if np.linalg.det(axes) < 0 else 1
+
+
+def _joined(parts):
+    """One (triangles, corners, xyz) array from the pieces of a surface."""
+    return np.concatenate(parts) if parts else np.empty((0, 3, 3), dtype=DTYPE)
 
 
 def cube_isosurface(data, origin, axes, isovalues, name="cube", wm=None):
     """Return set of triangles from cube file"""
     triangle_sets = [{"isovalue": iso, "name" : name} for iso in isovalues]
 
-    tri_list = marching_cube_box(data, isovalues)
+    tri_list = contour_triangles(data, isovalues)
 
     for iiso in range(len(isovalues)):
         triangle_sets[iiso]["triangles"] = transform_triangles(
@@ -71,9 +96,11 @@ def molden_isosurface(orbital, isovalues, resolution, name="iso", wm=None, metho
     """Return orbital triangles; resolution and rough_resolution are in angstrom."""
     p0, p1 = orbital.bounding_box(min([abs(x) for x in isovalues]) * 0.001)
     axes = np.eye(3, dtype=DTYPE) * bohr2ang
+    lattice = getattr(orbital, 'lattice', None)
+    block_sampler = (lambda *grid: lattice(*grid).block) if lattice else None
 
     return isosurface(p0, p1, resolution, isovalues, orbital.box_values, axes, name, wm,
-                      method=method, rough_resolution=rough_resolution)
+                      method=method, rough_resolution=rough_resolution, block_sampler=block_sampler)
 
 
 def field_isosurface(field: ScalarField, levels, resolution: float, name="iso", method="tiled"):
@@ -84,15 +111,20 @@ def field_isosurface(field: ScalarField, levels, resolution: float, name="iso", 
     threshold = min((abs(x) for x in levels if x), default=0.01) * 0.001
     lo, hi = field.bounds(threshold)
     return isosurface(lo, hi, resolution, levels, field.grid, np.eye(3, dtype=DTYPE),
-                      name, method=method, rough_resolution=0.6, units_per_angstrom=1.)
+                      name, method=method, rough_resolution=0.6, search_resolution=0.2, units_per_angstrom=1.,
+                      block_sampler=field.block_sampler)
 
 
 def isosurface(p0, p1, resolution, isovalues, box_func, axes, name, wm=None, method="adaptive",
-        rough_resolution=0.3, max_subdivide=8, *, units_per_angstrom=ang2bohr):
+        rough_resolution=0.3, max_subdivide=16, *, search_resolution=None, units_per_angstrom=ang2bohr,
+        block_sampler=None):
     """Sample Bohr-coordinate bounds with an angstrom target grid spacing.
 
     axes maps sampled coordinates to the output geometry. The low-level simple
     and adaptive routines continue to use grid counts and Bohr spacing directly.
+    The tiled and adaptive methods prefer block_sampler to box_func (see ScalarField.block_sampler).
+    The adaptive method looks for crossings at search_resolution, which decides how small
+    a separate lobe it can find, and refines them in blocks of up to rough_resolution.
     """
     if method not in ('simple', 'adaptive', 'tiled'):
         raise ValueError("Isosurface method must be 'simple', 'adaptive' or 'tiled'")
@@ -100,38 +132,83 @@ def isosurface(p0, p1, resolution, isovalues, box_func, axes, name, wm=None, met
         raise ValueError('Isosurface resolution must be finite and positive')
     if not math.isfinite(rough_resolution) or rough_resolution <= 0:
         raise ValueError('Rough resolution must be finite and positive')
+    if search_resolution is None:
+        search_resolution = rough_resolution
+    if not math.isfinite(search_resolution) or search_resolution <= 0:
+        raise ValueError('Search resolution must be finite and positive')
 
     if method == "adaptive":
         return isosurface_adaptive(p0, p1, rough_resolution*units_per_angstrom, resolution*units_per_angstrom,
-                                  max_subdivide, isovalues, box_func, axes, name, wm)
+                                  max_subdivide, isovalues, box_func, axes, name, wm, block_sampler,
+                                  search_resolution*units_per_angstrom)
     npoints = [max(1, math.ceil((b-a)/(resolution*units_per_angstrom))) for a, b in zip(p0, p1)]
     if method == 'tiled':
-        return isosurface_tiled(p0, p1, npoints, isovalues, box_func, axes, name)
+        return isosurface_tiled(p0, p1, npoints, isovalues, box_func, axes, name, block_sampler)
     return isosurface_simple(p0, p1, npoints, isovalues, box_func, axes, name, wm)
 
 
-def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name):
+def _thread_count():
+    """Threads for compiled kernels. Like surface jobs, use none inside interactive Blender."""
+    try:
+        import bpy
+    except ModuleNotFoundError:
+        interactive = False
+    else:
+        interactive = not bpy.app.background
+    return 1 if interactive else min(4, os.cpu_count() or 1)
+
+
+def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name, block_sampler=None):
     """Sample every grid point so even lobes inside a single coarse cell survive."""
     grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, counts)]
     step = (np.asarray(p1) - p0) / counts
-    surfaces = [{"isovalue": iso, "name": name, "triangles": []} for iso in isovalues]
     # Share one layer of samples between adjacent tiles; every cell belongs to
     # exactly one tile. Shell screening and marching cubes keep their native kernels.
     width = 32
-    for start in product(*(range(0, n, width) for n in counts)):
-        values = box_func(*(axis[i:i+width+1] for axis, i in zip(grid, start)))
+    winding = _winding(axes)
+    block, threadsafe = _sampler(grid, box_func, block_sampler)
+
+    def mesh_tile(start):
+        values = block(start, [min(i + width, n) + 1 for i, n in zip(start, counts)])
         low, high = values.min(), values.max()
         if not any(low <= level <= high for level in isovalues) or low == high:
-            continue
-        _mesh_tile(surfaces, values, isovalues, start, p0, step, axes)
-    return surfaces
+            return ()
+        return [((p0 + (triangles[:, ::winding] + start) * step) @ axes).astype(DTYPE)
+                for triangles in contour_triangles(values, isovalues)]
+
+    starts = list(product(*(range(0, n, width) for n in counts)))
+    threads = min(_thread_count(), len(starts)) if threadsafe else 1
+    if threads > 1:
+        # map() keeps the tile order, so the mesh does not depend on the thread count.
+        with ThreadPoolExecutor(threads) as pool:
+            tiles = list(pool.map(mesh_tile, starts))
+    else:
+        tiles = list(map(mesh_tile, starts))
+    return [{"isovalue": iso, "name": name, "triangles": _joined([tile[i] for tile in tiles if tile])}
+            for i, iso in enumerate(isovalues)]
 
 
-def _mesh_tile(surfaces, values, levels, start, origin, step, axes):
-    for surface, triangles in zip(surfaces, marching_cube_box(values, levels)):
-        if len(triangles):
-            points = origin + (np.asarray(triangles) + start) * step
-            surface["triangles"].extend((points @ axes).astype(DTYPE))
+def _sampler(grid, box_func, block_sampler):
+    """Return block(start, stop) for one grid, and whether threads may share it."""
+    block = block_sampler(*grid) if block_sampler else None
+    if block:
+        return block, True
+    return (lambda start, stop: box_func(*(axis[i:j] for axis, i, j in zip(grid, start, stop)))), False
+
+
+def _share_edge_crossings(points, counts):
+    """Give all crossings of one lattice edge the same position, in grid coordinates.
+
+    Blocks can round a shared sample differently. That moves a crossing noticeably
+    when its edge runs almost parallel to the surface, and would leave a gap.
+    """
+    corner = np.floor(points).astype(np.int64)
+    inside = points != corner
+    # A crossing lies strictly inside one edge, or on a lattice point (3).
+    axis = np.where(inside.any(axis=-1), inside.argmax(axis=-1), 3)
+    keys = np.ravel_multi_index((*np.moveaxis(corner, -1, 0), axis), (*(counts + 1), 4))
+    _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+    return points.reshape(-1, 3)[first][inverse.reshape(keys.shape)]
 
 
 def _crossing_cells(values, levels):
@@ -148,32 +225,68 @@ def _crossing_cells(values, levels):
     return np.argwhere(active)
 
 
-def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide, isovalues, box_func, axes, name, wm=None):
+def _search_cells(p0, p1, counts, divisions, levels, box_func, block_sampler):
+    """Find the cells that a level crosses, dividing each axis of a cell for the search."""
+    grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, counts * divisions)]
+    block, _ = _sampler(grid, box_func, block_sampler)
+    # Tiles of whole cells bound the memory for large molecules.
+    width = max(1, 32 // divisions)
+    found = []
+    for start in product(*(range(0, n, width) for n in counts)):
+        start = np.array(start)
+        stop = np.minimum(start + width, counts)
+        crossed = _crossing_cells(block(start * divisions, stop * divisions + 1), levels)
+        if len(crossed):
+            found.append(start + np.unique(crossed // divisions, axis=0))
+    return np.concatenate(found) if found else []
+
+
+def refinement_divisions(ratio, limit):
+    """Divide each axis for the next pass, using the fewest passes that reach the ratio.
+
+    The first pass takes the small factor. Dividing 20 into 2 × 10 samples a few
+    thousand blocks, but 10 × 2 ends with a tiny block for every fine crossing.
+    """
+    passes = 1
+    while limit**passes < max(ratio):
+        passes += 1
+    return -(-np.asarray(ratio) // limit**(passes - 1))
+
+
+def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide, isovalues, box_func, axes, name,
+        wm=None, block_sampler=None, resolution_search=None):
     """Refine coarse crossings, following each surface across sampled block faces."""
     if max_subdivide < 2:
         raise ValueError('Adaptive refinement requires at least two subdivisions')
     p0 = np.asarray(p0, dtype=float)
     extent = np.asarray(p1, dtype=float) - p0
-    counts = np.maximum(1, np.ceil(extent / resolution_start).astype(int))
     target = np.maximum(1, np.ceil(extent / resolution_end).astype(int))
-    grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, counts)]
-    cells = _crossing_cells(box_func(*grid), isovalues)
-    surfaces = [{"isovalue": iso, "name": name, "triangles": []} for iso in isovalues]
+    # A search below the target spacing would find lobes that the final mesh cannot show.
+    search = min(resolution_start, max(resolution_search or resolution_start, resolution_end))
+    # Large blocks are the fastest, but an intermediate pass between the search and the
+    # target would sample them more coarsely than the search, and lose lobes that it found.
+    for group in range(int(resolution_start / search + 1e-6), 0, -1):
+        counts = np.maximum(1, np.ceil(extent / (group * search) - 1e-6).astype(int))
+        if np.all(target <= counts * max_subdivide):
+            break
+    cells = _search_cells(p0, p1, counts, group, isovalues, box_func, block_sampler)
+    surfaces = [{"isovalue": iso, "name": name, "triangles": _joined([])} for iso in isovalues]
     while len(cells):
-        divisions = np.clip((target + counts - 1) // counts, 1, max_subdivide)
+        divisions = refinement_divisions((target + counts - 1) // counts, max_subdivide)
         fine_counts = counts * divisions
         final = np.all(fine_counts >= target)
-        # Every block uses slices of the same lattice, including its shared faces.
+        # Every block uses the same lattice, including its shared faces.
         grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, fine_counts)]
+        block, _ = _sampler(grid, box_func, block_sampler)
         step = extent / fine_counts
         pending = [tuple(cell) for cell in cells]
         visited = set(pending)
         children = []
+        meshes = [[] for _ in isovalues]
         while pending:
             cell = pending.pop()
             start = divisions * cell
-            samples = [axis[i:i+d+1] for axis, i, d in zip(grid, start, divisions)]
-            values = box_func(*samples)
+            values = block(start, start + divisions + 1)
             # A lobe may cross a face twice between its coarse corners. Follow
             # fine crossings into every such neighbor, even beyond the outline.
             for axis in range(3):
@@ -190,10 +303,16 @@ def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide,
                         pending.append(neighbor)
                         visited.add(neighbor)
             if final:
-                _mesh_tile(surfaces, values, isovalues, start, p0, step, axes)
+                for parts, triangles in zip(meshes, contour_triangles(values, isovalues)):
+                    if len(triangles):
+                        parts.append(triangles + start)
             else:
                 children.extend(start + _crossing_cells(values, isovalues))
         if final:
+            for surface, parts in zip(surfaces, meshes):
+                if parts:
+                    points = p0 + _share_edge_crossings(np.concatenate(parts), fine_counts) * step
+                    surface["triangles"] = (points[:, ::_winding(axes)] @ axes).astype(DTYPE)
             break
         counts = fine_counts
         cells = children
@@ -221,7 +340,7 @@ def isosurface_simple(p0, p1, nvoxels, isovalues, box_func, axes, name, wm=None)
     scaled_axes = np.array(axes, dtype=DTYPE) * np.array([xstep, ystep, zstep], dtype=DTYPE)[:, None]
 
     box_values = box_func(xvals, yvals, zvals)
-    tri_list = marching_cube_box(box_values, isovalues)
+    tri_list = contour_triangles(box_values, isovalues)
 
     origin = np.array(p0, dtype=DTYPE) @ axes
     for iiso in range(len(isovalues)):

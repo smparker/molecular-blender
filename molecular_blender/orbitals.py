@@ -281,11 +281,13 @@ class MOData:
 
         densities = {}
         if "polar" in geo:
-            # turbomole polarizabilities in occ-virt MO are stored in geo
+            # turbomole polarizabilities in occ-virt MO are stored in geo. A file sorted
+            # by energy can list an empty orbital before an occupied one.
             nvir = nmo - nocc
+            occupied, virtual = coeff[occupations > 0.0], coeff[occupations <= 0.0]
             for i, pair in enumerate(geo["polar"]):
                 vec = pair["vector"].reshape(nocc, nvir)
-                dens = np.einsum("iu,ia,av->uv", coeff[:nocc, :], vec, coeff[nocc:, :])
+                dens = np.einsum("iu,ia,av->uv", occupied, vec, virtual)
                 matrix = 2.0 * (dens + dens.T)
                 densities[f"polar{i:2d}"] = matrix
                 densities[f"response {pair.get('index', i + 1)}"] = matrix

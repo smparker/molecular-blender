@@ -1,5 +1,8 @@
 """Profile a signed HOMO from field sampling through construction of two Blender meshes.
 
+Tiles run in several threads. The ao and marching rows add up the time in all of
+them, so they can exceed the total, which is elapsed time.
+
 blender -b --factory-startup --python-exit-code 1 --python benchmarks/orbital_kernels.py -- [FILE ...]
 Pass one file per fresh Blender process to compare peak resident memory.
 Use -- --response to sample the first supplied phenanthroline DIPL response on a 100³ grid.
@@ -7,6 +10,7 @@ Use -- --response to sample the first supplied phenanthroline DIPL response on a
 from pathlib import Path
 from statistics import median
 import sys
+from threading import Lock
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,17 +34,22 @@ def profile(path):
     samples = []
     for run in range(4):
         times = dict(ao=0., marching=0., indexing=0., mesh=0.)
+        lock = Lock()
 
         def timed(stage, function):
             def measure(*args, **kwargs):
                 start = perf_counter()
                 value = function(*args, **kwargs)
-                times[stage] += perf_counter() - start
+                elapsed = perf_counter() - start
+                with lock:
+                    times[stage] += elapsed
                 return value
             return measure
 
-        evaluator = SimpleNamespace(box_values=timed('ao', field.evaluator.box_values),
-                                    bounding_box=field.evaluator.bounding_box)
+        def lattice(*axes, prepare=timed('ao', field.evaluator.lattice)):
+            return SimpleNamespace(block=timed('ao', prepare(*axes).block))
+
+        evaluator = SimpleNamespace(lattice=lattice, bounding_box=field.evaluator.bounding_box)
         with patch.object(field, 'evaluator', evaluator), \
              patch.object(isosurfaces, 'marching_cube_box', timed('marching', isosurfaces.marching_cube_box)):
             start = perf_counter()

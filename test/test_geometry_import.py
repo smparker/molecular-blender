@@ -1,4 +1,6 @@
 """Failed geometry imports must leave a styled scene ready for another attempt."""
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -104,8 +106,36 @@ class TestGeometryRollback(unittest.TestCase):
             atom = model.atoms[0]
             self.assertEqual(bpy.data.objects[atom.plus_charge].active_material.name, model.pluscharge_mat)
             self.assertEqual(bpy.data.objects[atom.neg_charge].active_material.name, model.negcharge_mat)
+        # Match the default field ramp: blue for positive, red for negative.
+        for model in models:
+            for name, strongest in ((model.pluscharge_mat, 2), (model.negcharge_mat, 0)):
+                material = bpy.data.materials[name]
+                shader = next(n for n in material.node_tree.nodes if n.type == 'BSDF_DIFFUSE')
+                for color in (material.diffuse_color, shader.inputs['Color'].default_value):
+                    self.assertEqual(max(range(3), key=lambda i: color[i]), strongest)
         self.assertNotEqual(models[0].pluscharge_mat, models[1].pluscharge_mat)
         self.assertNotEqual(models[0].negcharge_mat, models[1].negcharge_mat)
+
+    def test_cube_with_a_dummy_atom(self):
+        from molecular_blender.plotter import BlendMoleculeSetup
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'ghost.cube')
+            with open(path, 'w') as stream:
+                stream.write('ghost\n\n2 0 0 0\n2 1 0 0\n2 0 1 0\n2 0 0 1\n'
+                             '0 0. 0 0 0\n8 8. 0 0 9\n1 2 3 4 5 6 7 8\n')
+            model, _, _ = BlendMoleculeSetup(bpy.context, path, isovalues='')
+        self.assertEqual([atom.element.symbol for atom in model.atoms], ['q', 'o'])
+        colors = {tuple(bpy.data.objects[atom.name].active_material.diffuse_color) for atom in model.atoms}
+        self.assertEqual(len(colors), 2)
+
+    def test_both_palettes_color_every_atomic_number(self):
+        from molecular_blender.periodictable import elements, symbols
+        from molecular_blender.stylers import get_styler
+        for colors in ('default', 'vmd'):
+            styler = get_styler(dict(colors=colors))
+            for symbol in symbols:  # including the dummy atom at 0
+                with self.subTest(colors=colors, symbol=symbol):
+                    self.assertEqual(len(styler.element_color(elements[symbol])), 4)
 
     def test_names_fill_holes_and_charge_spheres_animate_independently(self):
         from pathlib import Path

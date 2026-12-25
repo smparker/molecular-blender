@@ -60,6 +60,13 @@ class Reader(object):
             raise EOFError
         return out
 
+    def only_blank_lines_left(self):
+        """Look ahead without moving the reader."""
+        position = self.f.tell()
+        blank = not any(line.strip() for line in iter(self.f.readline, ""))
+        self.f.seek(position)
+        return blank
+
     def error(self, section, message, **context):
         return InputError(self.filename, section, message, line=self.line_number,
                           **dict(self.context, **context))
@@ -252,6 +259,8 @@ def molecule_from_xyz(filename, options):
                 break
             fields = line.split()
             if not fields:
+                if index and reader.only_blank_lines_left():
+                    break
                 raise ValueError("Missing atom count")
             natoms = int(fields[0])
             if count is None:

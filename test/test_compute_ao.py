@@ -501,6 +501,87 @@ class TestNativeBuffers(unittest.TestCase):
             with self.assertRaises((TypeError, ValueError)):
                 field.box_values(None, y, z)
 
+    def test_lattice_blocks_match_point_values_for_s_through_g(self):
+        rng = np.random.default_rng(5)
+        def shells(ao):
+            start, out = 0, []
+            for l, center in enumerate(centers):
+                for exponents, weights in basis[l]:
+                    out.append(ao.Shell(center, l, exponents, weights, start))
+                    start += out[-1].size
+            return out, start
+        centers = rng.uniform(-1.5, 1.5, size=(5, 3))
+        # One single-primitive and one contracted shell of each kind.
+        basis = [[(rng.uniform(.3, .9, n), rng.uniform(.2, 1., n)) for n in (1, 3)] for _ in range(5)]
+        native, nao = shells(ao_cy)
+        coeff = rng.normal(size=nao).astype(np.float32)
+        # An asymmetric matrix, as in a response density.
+        matrix = rng.normal(size=(nao, nao)).astype(np.float32)
+        points = [np.sort(rng.uniform(-5, 5, n)).astype(np.float32) for n in (9, 8, 11)]
+        points[1] = points[1][::-1]
+        for kind, source in (('OrbitalCalculater', coeff), ('DensityCalculater', matrix)):
+            extra = () if source is coeff else (1.,)
+            axes = [axis.copy() for axis in points]
+            lattice = getattr(ao_cy, kind)(native, source, *extra).lattice(*axes)
+            for axis in axes:
+                axis.fill(np.nan)  # The lattice must not depend on the caller's arrays.
+            reference = getattr(ao_py, kind)(shells(ao_py)[0], source, *extra)
+            expected = np.array([[[reference.value(x, y, z) for z in points[2]] for y in points[1]] for x in points[0]])
+            scale = np.abs(expected).max()
+            for start, stop in (((0, 0, 0), (9, 8, 11)), ((2, 3, 4), (7, 8, 5)), ((8, 7, 0), (9, 8, 11))):
+                with self.subTest(kind=kind, start=start, stop=stop):
+                    window = tuple(slice(i, j) for i, j in zip(start, stop))
+                    np.testing.assert_allclose(lattice.block(start, stop), expected[window], atol=2e-6*scale)
+            self.assertEqual(lattice.block((1, 2, 3), (4, 2, 5)).shape, (3, 0, 2))
+            for start, stop in (((0, 0, 0), (10, 8, 11)), ((-1, 0, 0), (2, 2, 2)), ((3, 0, 0), (2, 2, 2))):
+                with self.subTest(kind=kind, start=start, stop=stop), self.assertRaisesRegex(ValueError, 'outside the grid'):
+                    lattice.block(start, stop)
+
+    def test_density_blocks_cut_shells_at_the_same_points(self):
+        # Values vanish exactly beyond the cutoff, so neighboring blocks agree on shared faces.
+        for l in (0, 1):
+            shell = ao_cy.Shell([0., 0., 0.], l, [.5], [1.], 0)
+            size = shell.size
+            density = ao_cy.DensityCalculater([shell], np.eye(size, dtype=np.float32), 1.)
+            axis = np.linspace(-9, 9, 73, dtype=np.float32)
+            whole = density.lattice(axis, axis, axis).block((0, 0, 0), (73, 73, 73))
+            self.assertTrue(np.any(whole == 0) and np.any(whole > 0))
+            for start in ((0, 24, 24), (48, 36, 36), (12, 48, 24)):
+                stop = [i + 13 for i in start]
+                values = density.lattice(axis, axis, axis).block(start, stop)
+                window = whole[tuple(map(slice, start, stop))]
+                np.testing.assert_array_equal(values == 0, window == 0)
+                np.testing.assert_allclose(values, window, rtol=1e-6)
+
+    def test_unsorted_z_drops_every_sample_beyond_the_cutoff(self):
+        # A cutoff of 0.1 makes the discarded values large enough to notice.
+        z = np.array([0., 2., 0., -2., .5, 9., -.5], dtype=np.float32)
+        zero = np.zeros(1, dtype=np.float32)
+        for l in (0, 1):
+            shell = ao_cy.Shell([0., 0., 0.], l, [1.], [1.], 0, thr=.1, denorm=False)
+            ones = np.ones(shell.size, dtype=np.float32)
+            for field in (ao_cy.OrbitalCalculater([shell], ones), ao_cy.DensityCalculater([shell], np.diag(ones), 1.)):
+                for axis in (z, np.sort(z), np.sort(z)[::-1]):
+                    with self.subTest(l=l, field=type(field).__name__, z=axis.tolist()):
+                        expected = [field.value(0., 0., v) for v in axis]
+                        self.assertIn(0., expected)
+                        np.testing.assert_allclose(field.box_values(zero, zero, axis).ravel(), expected, atol=1e-7)
+
+    def test_threads_share_a_lattice(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from molecular_blender.importers import molecule_from_file
+        from molecular_blender.orbitals import MOData
+        model = MOData.from_dict(molecule_from_file(os.path.join(EXAMPLES, 'water-sto-3g.molden'), {}))
+        axis = np.linspace(-6, 6, 65, dtype=np.float32)
+        blocks = [((i, j, k), (i+17, j+17, k+17)) for i in (0, 16, 32, 48) for j in (0, 16, 32, 48) for k in (0, 48)]
+        for name, field in (('orbital', model.get_orbital(model.homo())), ('density', model.get_density('density'))):
+            lattice = field.lattice(axis, axis, axis)
+            whole = lattice.block((0, 0, 0), (65, 65, 65))
+            with self.subTest(name), ThreadPoolExecutor(8) as pool:
+                results = list(pool.map(lambda block: lattice.block(*block), blocks*4))
+                for (start, stop), values in zip(blocks*4, results):
+                    np.testing.assert_allclose(values, whole[tuple(map(slice, start, stop))], atol=1e-7*max(1, whole.max()))
+
     def test_shell_storage_survives_caller_reuse(self):
         coefficients = np.array([2.], dtype=np.float32)
         shell = ao_cy.Shell([0., 0., 0.], 0, [.5], coefficients, 0, denorm=False)

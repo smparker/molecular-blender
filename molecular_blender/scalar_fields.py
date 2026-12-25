@@ -39,6 +39,14 @@ class ScalarField:
     def grid(self, x: ArrayLike, y: ArrayLike, z: ArrayLike) -> NDArray:
         raise NotImplementedError
 
+    def block_sampler(self, x: ArrayLike, y: ArrayLike, z: ArrayLike) -> Optional[Callable[..., NDArray]]:
+        """Prepare a fixed grid and return block(start, stop), which gives the values at
+        start <= index < stop and can run in several threads at once.
+
+        None means that blocks have to be sampled with grid(), one at a time.
+        """
+        return None
+
     def bounds(self, threshold: float = 1e-5) -> tuple[NDArray, NDArray]:
         raise NotImplementedError
 
@@ -103,8 +111,17 @@ class WavefunctionField(ScalarField):
     def batch(self, points):
         return np.asarray([self.evaluator.value(*p) for p in _points(points) * ang2bohr], dtype=np.float32)
 
+    @staticmethod
+    def _bohr_axes(x, y, z):
+        return [np.ascontiguousarray(a * ang2bohr, dtype=np.float32) for a in _axes(x, y, z)]
+
+    def block_sampler(self, x, y, z):
+        # Only the compiled evaluators provide a lattice.
+        lattice = getattr(self.evaluator, 'lattice', None)
+        return lattice(*self._bohr_axes(x, y, z)).block if lattice else None
+
     def grid(self, x, y, z):
-        axes = [np.ascontiguousarray(a * ang2bohr, dtype=np.float32) for a in _axes(x, y, z)]
+        axes = self._bohr_axes(x, y, z)
         if any(axis.size == 0 for axis in axes):
             return np.empty(tuple(a.size for a in axes), dtype=np.float32)
         return self.evaluator.box_values(*axes)
