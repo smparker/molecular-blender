@@ -149,7 +149,16 @@ elements = {
     'sg': Element(1.00, 1.00,   271.1339363, "Seaborgium", "sg"),
     'bh': Element(1.00, 1.00,   272.1382658, "Bohrium", "bh"),
     'hs': Element(1.00, 1.00,   270.1342927, "Hassium", "hs"),
-    'mt': Element(1.00, 1.00,   276.1515959, "Meitnerium", "mt")
+    'mt': Element(1.00, 1.00,   276.1515959, "Meitnerium", "mt"),
+    'ds': Element(1.00, 1.00,     281.16451, "Darmstadtium", "ds"),
+    'rg': Element(1.00, 1.00,     282.16912, "Roentgenium", "rg"),
+    'cn': Element(1.00, 1.00,     285.17712, "Copernicium", "cn"),
+    'nh': Element(1.00, 1.00,     286.18221, "Nihonium", "nh"),
+    'fl': Element(1.00, 1.00,     289.19042, "Flerovium", "fl"),
+    'mc': Element(1.00, 1.00,     289.19363, "Moscovium", "mc"),
+    'lv': Element(1.00, 1.00,     293.20449, "Livermorium", "lv"),
+    'ts': Element(1.00, 1.00,     294.21046, "Tennessine", "ts"),
+    'og': Element(1.00, 1.00,     294.21392, "Oganesson", "og")
 }
 
 
@@ -163,4 +172,4 @@ symbols = ["q",
            "re", "os", "ir", "pt", "au", "hg", "tl", "pb", "bi", "po", "at", "rn",
            "fr", "ra", "ac", "th", "pa", "u", "np", "pu", "am", "cm", "bk", "cf",
            "es", "fm", "md", "no", "lr", "rf", "db", "sg", "bh", "hs", "mt", "ds",
-           "rg", "cn", "uut", "fl", "uup", "lv", "uus", "uuo"]
+           "rg", "cn", "nh", "fl", "mc", "lv", "ts", "og"]

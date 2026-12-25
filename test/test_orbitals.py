@@ -104,6 +104,17 @@ class TestMODataPolarizability(unittest.TestCase):
         assert abs(integrate) < 0.5
 
 
+    def test_response_does_not_depend_on_occupied_orbitals_coming_first(self):
+        geo = molecule_from_file(os.path.join(EXAMPLES, "water-sto-3g.molden"), {})
+        nocc = sum(float(orb['occup']) > 0 for orb in geo['mo'])
+        nvir = len(geo['mo']) - nocc
+        geo['polar'] = [dict(index=1, eigenvalue=1., vector=np.random.default_rng(0).normal(size=nocc*nvir))]
+        expected = MOData.from_dict(geo).densities['response 1']
+        # Move an empty orbital between occupied ones without changing the order within either set.
+        mixed = dict(geo, mo=geo['mo'][:nocc-1] + [geo['mo'][nocc], geo['mo'][nocc-1]] + geo['mo'][nocc+1:])
+        np.testing.assert_allclose(MOData.from_dict(mixed).densities['response 1'], expected, atol=1e-6)
+
+
 class TestMODataSpinDensities(unittest.TestCase):
     def setUp(self):
         geo = molecule_from_file(os.path.join(EXAMPLES, "water-sto-3g.molden"), {})

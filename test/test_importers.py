@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import numpy as np
 
+from molecular_blender.diagnostics import InputError
 from molecular_blender.importers import (
     Reader, molecule_from_file, molecule_from_xyz, molecule_from_cube,
     molecule_from_molden, molecule_from_json,
@@ -138,6 +139,22 @@ class TestXYZRead(unittest.TestCase):
         geo = molecule_from_xyz(os.path.join(EXAMPLES, "tetracene_dimer.xyz"), {})
         assert len(geo["atoms"]) == 60
         assert geo["atoms"][0]["symbol"] == "c"
+
+    def test_xyz_accepts_blank_lines_only_after_the_last_frame(self):
+        frame = '2\n\nH 0 0 0\nH 0 0 .74\n'
+        for tail in ('\n', '\n\n', '  \n\t\n', '\n   '):
+            for frames in (1, 2):
+                for plot_type in ('auto', 'animate', 'frame'):
+                    with self.subTest(tail=tail, frames=frames, plot_type=plot_type):
+                        path = self._write('tail.xyz', frame*frames + tail)
+                        data = molecule_from_xyz(path, dict(plot_type=plot_type))
+                        self.assertEqual(data['frame_numbers'], list(range(1 if plot_type == 'frame' else frames)))
+        # A blank line in front of more data or an empty file still names the missing count.
+        for text, line in ((frame + '\n' + frame, 5), ('\n' + frame, 1), ('\n\n', 1)):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(InputError, 'Missing atom count') as caught:
+                    molecule_from_xyz(self._write('gap.xyz', text), dict(plot_type='auto'))
+                self.assertEqual(caught.exception.line, line)
 
     def test_xyz_frame_atom_coordinate_and_physical_line(self):
         for row, message in [('H 0 bad 0\n', "y value, found 'bad'"),
@@ -545,6 +562,15 @@ class TestPeriodicTable(unittest.TestCase):
     def test_element_str(self):
         from molecular_blender.periodictable import elements
         assert str(elements["h"]) == "h"
+
+    def test_every_atomic_number_has_an_element(self):
+        from molecular_blender.periodictable import elements, symbols
+        self.assertEqual(len(symbols), 119)
+        self.assertEqual(set(symbols), set(elements))
+        for symbol in symbols:
+            self.assertEqual(elements[symbol].symbol, symbol)
+        self.assertEqual([symbols[z] for z in (112, 113, 114, 115, 116, 117, 118)],
+                         ['cn', 'nh', 'fl', 'mc', 'lv', 'ts', 'og'])
 
     def test_symbols_list(self):
         from molecular_blender.periodictable import symbols
