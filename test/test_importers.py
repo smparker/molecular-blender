@@ -121,6 +121,75 @@ class TestMoleculeFromFileDispatch(unittest.TestCase):
 
 # -- XYZ reading --
 
+class TestTextEncodings(unittest.TestCase):
+    """An Å or an accent in a comment must not decide whether a file imports."""
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def variants(self, name, text):
+        """The same file with \u00c5ngstr\u00f6m for its @, as different editors would store it."""
+        text = text.replace('@', '\u00c5ngstr\u00f6m')
+        path = self.root / name
+        for label, data in (('UTF-8', text.encode()), ('byte-order mark', text.encode('utf-8-sig')),
+                            ('Latin-1', text.encode('latin-1'))):
+            path.write_bytes(data)
+            yield label, str(path)
+
+    def test_molecule_files(self):
+        examples = Path(EXAMPLES)
+        molden = (examples / 'water-sto-3g.molden').read_text()
+        self.assertTrue(molden.startswith('[Molden Format]\n'))
+        cube = (examples / 'water.cube').read_text().split('\n', 2)
+        sources = {
+            'path.xyz': ''.join(f'2\nframe {i} in @ @ @\nH 0 0 {i}\nO 0 1 {i}\n' for i in range(40)),
+            'bonds.sdf': (examples / 'bond_orders.sdf').read_text().replace('Conjugated', '@', 1),
+            # The title makes the reader go back to marks behind the special characters.
+            'water.molden': molden.replace('[Molden Format]\n', '[Molden Format]\n[Title]\n @, @\n', 1),
+            'water.cube': '\n'.join(['in @', '@'] + cube[2:]),
+        }
+        def read(path):
+            """Separate the text that the encodings change from everything else."""
+            data = molecule_from_file(path, {})
+            data.pop('source')
+            comments = []
+            if 'volume' in data:
+                comments = data['volume'].pop('comments')
+                data['volume'].pop('source')
+            return data, [data.pop('title', '')] + comments
+        for name, text in sources.items():
+            plain = self.root / ('plain-' + name)
+            plain.write_text(text.replace('@', 'x'))
+            expected, words = read(str(plain))
+            self.assertTrue(expected['atoms'])
+            for label, path in self.variants(name, text):
+                with self.subTest(name=name, encoding=label):
+                    actual, texts = read(path)
+                    np.testing.assert_equal(actual, expected)
+                    self.assertEqual([t.replace('\u00c5ngstr\u00f6m', 'x') for t in texts], words)
+
+    def test_manifests_and_response_files(self):
+        from molecular_blender.importers import preview_molden_convention
+        from molecular_blender.turbomole_reader import response_headers
+        (self.root / 'one.xyz').write_text('1\n\nH 0 0 0\n')
+        manifest = json.dumps(dict(note='@', molecules=[dict(filename='one.xyz')]), ensure_ascii=False)
+        dipl = (Path(EXAMPLES) / 'dipl_a').read_text()
+        self.assertTrue(dipl.startswith('$title\n'))
+        pairs = response_headers(os.path.join(EXAMPLES, 'dipl_a'))
+        self.assertTrue(pairs)
+        for label, path in self.variants('molecules.json', manifest):
+            with self.subTest(file='manifest', encoding=label):
+                self.assertEqual([a['symbol'] for a in molecule_from_file(path, {})['atoms']], ['h'])
+        for label, path in self.variants('orca.molden', '[Molden Format]\n[Title]\n Molden file created by orca_2mkl for BaseName=@\n'):
+            with self.subTest(file='Molden preview', encoding=label):
+                self.assertEqual(preview_molden_convention(path), 'orca')
+        for label, path in self.variants('dipl_a', dipl.replace('$title\n', '$title @\n', 1)):
+            with self.subTest(file='DIPL', encoding=label):
+                self.assertEqual(response_headers(path), pairs)
+                self.assertEqual(read_dipl_file(path).get_section('symmetry'), 'c1')
+
+
 class TestXYZRead(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

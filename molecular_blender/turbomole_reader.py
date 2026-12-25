@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .diagnostics import InputError
+from .text_files import open_text
 
 PAIR_HEADER = re.compile(r'(\d+)\s+eigenvalue\s*=\s*(\S+)')
 
@@ -38,7 +39,7 @@ def response_headers(path):
     """Preview the eigenpair IDs and values without allocating response vectors."""
     pairs = []
     inside = False
-    with open(path) as source:
+    with open_text(path) as source:
         for row in source:
             line = row.strip()
             if line.startswith('$'):
@@ -133,7 +134,7 @@ class DiplParser:
 
 
 def read_dipl_file(file_path: str):
-    with open(file_path) as source:
+    with open_text(file_path) as source:
         parser = DiplParser(source.read(), file_path)
     sym = parser.get_section('symmetry')
     if sym != "c1":

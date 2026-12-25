@@ -3,9 +3,29 @@ from pathlib import Path
 import json
 import os
 import pickle
+import shutil
 import sys
+import threading
 import time
 import traceback
+
+
+def quit_with_parent(directory):
+    """End this process and remove its files once Blender is gone, even after a crash.
+
+    Blender holds the other end of standard input and never writes to it, so the
+    input ends only when Blender does.
+    """
+    def wait():
+        try:
+            while os.read(0, 1):
+                pass
+        except OSError:
+            return  # Without a readable input there is nothing to watch.
+        if (directory / 'request.pkl').is_file():
+            shutil.rmtree(directory, ignore_errors=True)
+        os._exit(1)
+    threading.Thread(target=wait, daemon=True).start()
 
 
 def main(directory):
@@ -54,10 +74,12 @@ def main(directory):
             with (directory / 'result.pkl').open('wb') as stream:
                 pickle.dump(result, stream, protocol=4)
     except Exception as exc:
-        (directory / 'error.txt').write_text(str(exc))
+        (directory / 'error.txt').write_text(str(exc), encoding='utf-8', errors='backslashreplace')
         traceback.print_exc()
         raise
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[sys.argv.index('--') + 1]))
+    job_directory = Path(sys.argv[sys.argv.index('--') + 1])
+    quit_with_parent(job_directory)
+    main(job_directory)
