@@ -1,10 +1,14 @@
 """Process lifetime and Blender modal cancellation regressions."""
+import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from molecular_blender.surface_jobs import SurfaceJob, cancel_all_jobs
@@ -34,6 +38,29 @@ class TestSurfaceJobLifetime(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'cancelled'):
             job.result()
         job.cancel()  # repeated cleanup is harmless
+
+    def test_worker_ends_with_the_input_that_blender_holds(self):
+        root = Path(__file__).resolve().parents[1]
+        code = ('import sys, time; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
+                'from molecular_blender.surface_worker import quit_with_parent; '
+                'quit_with_parent(Path(sys.argv[2])); print("ready", flush=True); time.sleep(60)')
+        for request in (True, False):
+            with self.subTest(request=request), tempfile.TemporaryDirectory() as parent:
+                directory = Path(parent, 'job')
+                directory.mkdir()
+                (directory / ('request.pkl' if request else 'unrelated')).write_bytes(b'')
+                with subprocess.Popen([sys.executable, '-c', code, str(root), str(directory)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                    try:
+                        self.assertEqual(process.stdout.readline().strip(), b'ready')
+                        time.sleep(.3)
+                        self.assertIsNone(process.poll())
+                        process.stdin.close()
+                        self.assertEqual(process.wait(timeout=10), 1)
+                    finally:
+                        process.kill()
+                # Only a job's own directory is removed.
+                self.assertEqual(directory.exists(), not request)
 
     def test_launch_failure_cleans_temporary_directory(self):
         from tempfile import TemporaryDirectory
@@ -222,6 +249,50 @@ class TestSurfaceWorker(unittest.TestCase):
         for timepoint, count in ((1, 2), (3, 0), (4, 0), (5, 2), (7, 2)):
             scene.frame_set(timepoint)
             self.assertEqual(sum(not o.hide_viewport and not o.hide_render for o in objects), count)
+
+    @unittest.skipUnless(os.name == 'posix', 'finds the worker by its process ID')
+    def test_worker_ends_when_blender_crashes(self):
+        # The worker of a five-frame trajectory waits while two frames are unread.
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as folder:
+            samples = [0] * 125
+            samples[37], samples[87] = 1, -1
+            Path(folder, 'signed.cube').write_text('signed\nfield\n1 0 0 0\n-5 .2 0 0\n-5 0 .2 0\n-5 0 0 .2\n'
+                                                   '6 0 0 0 0\n' + ' '.join(map(str, samples)))
+            entry = dict(units='au', linear_combination=[dict(filename='signed.cube', coefficient=1)])
+            manifest = Path(folder, 'path.json')
+            manifest.write_text(json.dumps(dict(molecules=[dict(entry, frame=i) for i in range(5)])))
+            script = Path(folder, 'crash.py')
+            script.write_text(f"""
+import os, sys, time
+sys.path.insert(0, {str(root)!r})
+import bpy
+from molecular_blender.plotter import BlendMoleculeSetup
+from molecular_blender.surface_jobs import SurfaceJob
+model, _, options = BlendMoleculeSetup(bpy.context, {str(manifest)!r}, cumulative=False, isovalues='.5,-.5', remesh=0)
+job = SurfaceJob(bpy.app.binary_path, model.surface_input, options, stream_frames=True)
+while job.running and not (job.directory / 'frame-1.pkl').exists():
+    time.sleep(.02)
+time.sleep(.2)
+if job.running:
+    print('WORKER', job.process.pid, job.directory, flush=True)
+os._exit(3)
+""")
+            blender = subprocess.run([bpy.app.binary_path, '--background', '--factory-startup', '--python', str(script)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        output = blender.stdout.decode(errors='replace')
+        self.assertEqual(blender.returncode, 3, output)
+        _, pid, directory = next(line for line in output.splitlines() if line.startswith('WORKER ')).split(' ', 2)
+        def alive():
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', pid], stdout=subprocess.PIPE).stdout.strip()
+            return bool(state) and not state.startswith(b'Z')
+        deadline = time.monotonic() + 10
+        while alive() and time.monotonic() < deadline:
+            time.sleep(.05)
+        if alive():
+            os.kill(int(pid), 9)
+            self.fail('The worker outlived Blender')
+        self.assertFalse(os.path.exists(directory))
 
     def test_worker_reports_errors(self):
         job = SurfaceJob(bpy.app.binary_path, {}, {})

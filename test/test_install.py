@@ -11,6 +11,20 @@ from unittest.mock import patch
 import blender_setup
 
 
+class TestAddonFiles(unittest.TestCase):
+    def test_neighboring_ignored_folders_are_all_skipped(self):
+        from _setuputils.addon_files import iterRelativeAddonFiles, iterRelativeExportCFiles
+        with tempfile.TemporaryDirectory() as root:
+            for name in ('__init__.py', 'data/table.py', '.git/config', '__pycache__/a.pyc',
+                         'data/.git/config', 'data/__pycache__/b.pyc'):
+                path = Path(root, name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('')
+            for files in (iterRelativeAddonFiles, iterRelativeExportCFiles):
+                with self.subTest(files=files.__name__):
+                    self.assertEqual({Path(name).as_posix() for name in files(root)}, {'__init__.py', 'data/table.py'})
+
+
 class TestInstallTargets(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

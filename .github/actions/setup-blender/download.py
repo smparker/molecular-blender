@@ -20,6 +20,16 @@ ARCHIVES = {
         "macos-arm64.dmg": "32297d20fae74683052267b9171945712c0aeb8a499d8e677e44740d3e30a034",
         "windows-x64.zip": "933a62a770c941e316535f893629ff106ddd2aa5a956f0081ec557439073d4f6",
     },
+    "5.2.6": {
+        "linux-x64.tar.xz": "cb46b4a3f2cb033e4a1813d024ca5b184bd8738194e5aca8e6d313cd8a4cde4e",
+        "macos-arm64.dmg": "443a85db32d012141f7420a656f6eea6199a93e29fa32d306de087bb4b48abde",
+        "windows-x64.zip": "005457c5228eb777adadc3587a8d8eef864cac730b92001f6cffd1918c1f033e",
+    },
+    "5.3.1": {
+        "linux-x64.tar.xz": "32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe",
+        "macos-arm64.dmg": "06033f8b57a87dc29cd93ad0046cb9b8aabfdcc7f03414bf31d652670da7288f",
+        "windows-x64.zip": "7545c1e6e505297e8ba63d2cd6939daeba6c90c91946a8f6b7ef741e334b8005",
+    },
 }
 
 

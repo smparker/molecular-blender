@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 from molecular_blender.importers import molecule_from_cube
 from molecular_blender.constants import bohr2ang
+from molecular_blender.util import animation_curves
 
 
 def cube_text(header='-1 0 0 0', labels='2 5\n9\n'):
@@ -214,7 +215,7 @@ class TestCubeDatasets(unittest.TestCase):
             self.assertAlmostEqual(np.ptp(surface['vertices'][:, 2]), expected_spacing)
             switch_frames = ([1, 7] if surface['name'] in frames[1] else
                              [1, 11, 17] if surface['name'] in frames[11] else [1, 17])
-            for curve in obj.animation_data.action.fcurves:
+            for curve in animation_curves(obj.animation_data):
                 self.assertEqual([p.co.x for p in curve.keyframe_points], switch_frames)
         for time, sample in ((0, 1), (1, 1), (6, 1), (7, 7), (10, 7), (11, 11), (16, 11), (25, 17), (2, 1)):
             bpy.context.scene.frame_set(time)

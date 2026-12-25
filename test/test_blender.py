@@ -8,6 +8,7 @@ import sys
 import re
 
 import molecular_blender as mb
+from molecular_blender.util import animation_curves
 import numpy as np
 
 try:
@@ -68,11 +69,13 @@ class TestAnimateBallAndSticks(unittest.TestCase):
         self.assertEqual(nact, 11, 'Incorrect number of actions registered.')
 
         action = bpy.data.actions["benzopentyl_twist_c5Action"]
-        nfcurves = len(action.fcurves)
+        atom, = [obj for obj in bpy.data.objects if obj.animation_data and obj.animation_data.action == action]
+        fcurves = animation_curves(atom.animation_data)
+        nfcurves = len(fcurves)
         self.assertEqual(
             nfcurves, 3, 'Incorrect number of fcurves registered.')
 
-        nkeyframe_points = len(action.fcurves[0].keyframe_points)
+        nkeyframe_points = len(fcurves[0].keyframe_points)
         self.assertEqual(nkeyframe_points, 4,
                          'Incorrect number of keyframe points registered.')
 

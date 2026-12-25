@@ -12,6 +12,35 @@ except ImportError:
 
 
 @unittest.skipUnless(bpy, 'requires Blender')
+class TestAnimationCurves(unittest.TestCase):
+    """Blender 4.4 and later keep each datablock's curves in a slot of its action."""
+    def test_curves_belong_to_the_slot_that_an_object_or_strip_plays(self):
+        from molecular_blender.util import animation_curves
+        from molecular_blender.vibrations import _has_delta_animation
+        def paths(user):
+            return {curve.data_path for curve in animation_curves(user)}
+        moved, scaled, still = [bpy.data.objects.new(name, None) for name in ('moved', 'scaled', 'still')]
+        self.assertFalse(paths(still.animation_data) or paths(still.animation_data_create()))
+        moved.keyframe_insert('delta_location', frame=1)
+        action = moved.animation_data.action
+        self.assertEqual(paths(moved.animation_data), {'delta_location'})
+        # Editing a tilt copies a shared action, and the copy must stay connected.
+        moved.animation_data.action = action.copy()
+        self.assertEqual(paths(moved.animation_data), {'delta_location'})
+        strip = still.animation_data.nla_tracks.new().strips.new('strip', 1, action)
+        self.assertEqual(paths(strip), {'delta_location'})
+        self.assertTrue(_has_delta_animation(moved) and _has_delta_animation(still))
+        if hasattr(action, 'slots'):
+            animation = scaled.animation_data_create()
+            animation.action = action
+            animation.action_slot = action.slots.new('OBJECT', 'scaled')
+            scaled.keyframe_insert('scale', frame=1)
+            self.assertEqual(animation.action, action)
+            self.assertEqual(paths(animation), {'scale'})
+            self.assertFalse(_has_delta_animation(scaled))
+
+
+@unittest.skipUnless(bpy, 'requires Blender')
 class TestModePreview(unittest.TestCase):
     def test_signed_mode_motion_preserves_authored_positions_and_offsets(self):
         from molecular_blender import scene_panel

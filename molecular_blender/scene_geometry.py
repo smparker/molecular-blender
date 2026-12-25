@@ -12,7 +12,7 @@ from .geometry_import import track_new
 from .scene_resources import discard_profile
 from .options import get_frame_mapper
 from .periodictable import elements
-from .util import Timer, stopwatch, unique_name
+from .util import Timer, animation_curves, stopwatch, unique_name
 
 
 Style = namedtuple(
@@ -397,7 +397,7 @@ def plot_gradients(molecule, options):
                 for path in ('location', 'rotation_quaternion', 'scale'):
                     arrow.keyframe_insert(data_path=path, frame=frame_for(i))
         if animate and interpolation:
-            for curve in arrow.animation_data.action.fcurves:
+            for curve in animation_curves(arrow.animation_data):
                 for key in curve.keyframe_points:
                     key.interpolation = interpolation
 

@@ -6,10 +6,12 @@ import bpy
 from bpy.props import EnumProperty, FloatProperty, IntProperty
 
 from .scene_state import ID, owned_objects, read_record, resolve_owner
+from .util import animation_curves
 
 DATA = 'mb_vibrations'
 BASE = 'mb_vibration_base'
 ACTIVE = 'mb_preview_mode'
+MODE = 'mb_vibration_mode'
 
 
 def store_modes(owner, data):
@@ -18,7 +20,7 @@ def store_modes(owner, data):
 
     owner[DATA] = dict(frequencies=data['frequencies'], equilibrium=flatten(data['equilibrium']),
                        vectors={str(i): flatten(mode) for i, mode in enumerate(data['displacements'], 1)})
-    owner['mb_vibration_mode'] = next((i for i, f in enumerate(data['frequencies']) if abs(f) > 1.e-8), 0)
+    owner[MODE] = next((i for i, f in enumerate(data['frequencies']) if abs(f) > 1.e-8), 0)
 
 
 @lru_cache(maxsize=None)
@@ -31,22 +33,30 @@ def _modes(owner, context):
     return _frequency_items(tuple(owner[DATA]['frequencies'])) if DATA in owner else []
 
 
+# Imports choose a mode by its key, also in scripts that do not register the
+# panel. Blender 5 keeps registered settings apart from such keys.
+def _get_mode(owner):
+    return owner.get(MODE, 0)
+
+
+def _set_mode(owner, value):
+    owner[MODE] = value
+
+
 def _has_delta_animation(obj):
     anim = obj.animation_data
     if anim is None:
         return False
     if any(c.data_path == 'delta_location' for c in anim.drivers):
         return True
-    actions = [anim.action]
-    def strip_actions(strips):
+    users = [anim]
+    def nested(strips):
         for strip in strips:
-            if strip.action:
-                yield strip.action
-            yield from strip_actions(strip.strips)
+            yield strip
+            yield from nested(strip.strips)
     for track in anim.nla_tracks:
-        actions.extend(strip_actions(track.strips))
-    return any(action and any(c.data_path == 'delta_location' for c in action.fcurves)
-               for action in actions)
+        users.extend(nested(track.strips))
+    return any(c.data_path == 'delta_location' for user in users for c in animation_curves(user))
 
 
 def clear_mode(owner):
@@ -148,7 +158,7 @@ def draw_modes(layout, owner, context):
 
 
 def register_properties():
-    bpy.types.Object.mb_vibration_mode = EnumProperty(name='Mode', items=_modes)
+    bpy.types.Object.mb_vibration_mode = EnumProperty(name='Mode', items=_modes, get=_get_mode, set=_set_mode)
     bpy.types.Object.mb_mode_amplitude = FloatProperty(name='Peak displacement (Å)', min=0., default=.3,
         description='Maximum displacement of any atom from mode equilibrium')
     bpy.types.Object.mb_mode_period = IntProperty(name='Frames per cycle', min=2, default=24)
