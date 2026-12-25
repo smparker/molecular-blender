@@ -501,6 +501,52 @@ class TestNativeBuffers(unittest.TestCase):
             with self.assertRaises((TypeError, ValueError)):
                 field.box_values(None, y, z)
 
+    def test_lattice_blocks_match_point_values_for_s_through_g(self):
+        rng = np.random.default_rng(5)
+        def shells(ao):
+            start, out = 0, []
+            for l, center in enumerate(centers):
+                for exponents, weights in basis[l]:
+                    out.append(ao.Shell(center, l, exponents, weights, start))
+                    start += out[-1].size
+            return out, start
+        centers = rng.uniform(-1.5, 1.5, size=(5, 3))
+        # One single-primitive and one contracted shell of each kind.
+        basis = [[(rng.uniform(.3, .9, n), rng.uniform(.2, 1., n)) for n in (1, 3)] for _ in range(5)]
+        native, nao = shells(ao_cy)
+        coeff = rng.normal(size=nao).astype(np.float32)
+        orbital = ao_cy.OrbitalCalculater(native, coeff)
+        reference = ao_py.OrbitalCalculater(shells(ao_py)[0], coeff)
+        axes = [np.sort(rng.uniform(-5, 5, n)).astype(np.float32) for n in (9, 8, 11)]
+        axes[1] = axes[1][::-1]
+        expected = np.array([[[reference.value(x, y, z) for z in axes[2]] for y in axes[1]] for x in axes[0]])
+        scale = np.abs(expected).max()
+        lattice = orbital.lattice(*axes)
+        for axis in axes:
+            axis.fill(np.nan)  # The lattice must not depend on the caller's arrays.
+        for start, stop in (((0, 0, 0), (9, 8, 11)), ((2, 3, 4), (7, 8, 5)), ((8, 7, 0), (9, 8, 11))):
+            with self.subTest(start=start, stop=stop):
+                window = tuple(slice(i, j) for i, j in zip(start, stop))
+                np.testing.assert_allclose(lattice.block(start, stop), expected[window], atol=2e-6*scale)
+        self.assertEqual(lattice.block((1, 2, 3), (4, 2, 5)).shape, (3, 0, 2))
+        for start, stop in (((0, 0, 0), (10, 8, 11)), ((-1, 0, 0), (2, 2, 2)), ((3, 0, 0), (2, 2, 2))):
+            with self.subTest(start=start, stop=stop), self.assertRaisesRegex(ValueError, 'outside the grid'):
+                lattice.block(start, stop)
+
+    def test_threads_share_a_lattice(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from molecular_blender.importers import molecule_from_file
+        from molecular_blender.orbitals import MOData
+        model = MOData.from_dict(molecule_from_file(os.path.join(EXAMPLES, 'water-sto-3g.molden'), {}))
+        axis = np.linspace(-6, 6, 65, dtype=np.float32)
+        lattice = model.get_orbital(model.homo()).lattice(axis, axis, axis)
+        whole = lattice.block((0, 0, 0), (65, 65, 65))
+        blocks = [((i, j, k), (i+17, j+17, k+17)) for i in (0, 16, 32, 48) for j in (0, 16, 32, 48) for k in (0, 48)]
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda block: lattice.block(*block), blocks*4))
+        for (start, stop), values in zip(blocks*4, results):
+            np.testing.assert_allclose(values, whole[tuple(map(slice, start, stop))], atol=1e-7)
+
     def test_shell_storage_survives_caller_reuse(self):
         coefficients = np.array([2.], dtype=np.float32)
         shell = ao_cy.Shell([0., 0., 0.], 0, [.5], coefficients, 0, denorm=False)

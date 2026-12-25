@@ -1,14 +1,20 @@
 """Tests for molecular_blender.isosurfaces"""
 
 import os
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import numpy as np
 
+from molecular_blender import isosurfaces, surface_geometry
 from molecular_blender.isosurfaces import (
+    field_isosurface,
     transform_triangles, cube_isosurface, isosurface_simple,
-    isosurface_adaptive, isosurface, molden_isosurface,
+    isosurface_adaptive, isosurface, molden_isosurface, refinement_divisions,
 )
 from molecular_blender.constants import bohr2ang
+from molecular_blender.surface_geometry import index_field_triangles
 
 EXAMPLES = os.path.join(os.path.dirname(__file__), "../examples")
 DTYPE = np.float32
@@ -113,14 +119,74 @@ class TestIsosurfaceAdaptive(unittest.TestCase):
             lobes = isosurface_adaptive([-3]*3, [3]*3, 1.1, spacing, 4, [.18, -.18],
                                         pi_field, np.eye(3)*bohr2ang, 'pi')
             for lobe in lobes:
-                xyz = np.asarray(lobe['triangles']).reshape(-1, 3)
-                self.assertGreater(len(xyz), 0)
-                # Merge repeated edge intersections at float32 precision.
-                _, indices = np.unique(xyz.astype(float).round(5), axis=0, return_inverse=True)
-                faces = indices.reshape(-1, 3)
+                # Rounding would separate equal intersections on either side of a bin boundary.
+                _, faces = index_field_triangles(lobe['triangles'], spacing*bohr2ang)
+                self.assertGreater(len(faces), 0)
                 edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
                 _, incidence = np.unique(edges, axis=0, return_counts=True)
                 self.assertTrue(np.all(incidence == 2), 'open edge on the signed lobe')
+
+    def test_refinement_splits_evenly_and_stays_near_the_target(self):
+        for ratio, limit, expected in ((1, 16, 1), (12, 16, 12), (16, 16, 16), (17, 16, 5),
+                                       (24, 8, 5), (64, 8, 8), (65, 8, 5), (343, 8, 7)):
+            with self.subTest(ratio=ratio, limit=limit):
+                np.testing.assert_array_equal(refinement_divisions(np.array([ratio]*3), limit), [expected]*3)
+        # Axes round separately, and all of them reach their targets in the same number of passes.
+        np.testing.assert_array_equal(refinement_divisions(np.array([20, 17, 1]), 16), [5, 5, 1])
+        for ratio in range(1, 601):
+            for limit in (2, 4, 8, 16):
+                remaining, total, passes = ratio, 1, 0
+                while remaining > 1:
+                    d = int(refinement_divisions(np.array([remaining]), limit)[0])
+                    self.assertTrue(1 < d <= limit)
+                    total, remaining, passes = total*d, -(-remaining//d), passes + 1
+                self.assertGreaterEqual(total, ratio)
+                self.assertLess(limit**max(0, passes-1), max(ratio, 2))
+
+    def test_default_density_spacing_needs_one_refinement_pass(self):
+        spacings, sizes = [], []
+        def blob(x, y, z):
+            spacings.append(max(np.diff(axis).max() for axis in (x, y, z)))
+            sizes.append(len(x)*len(y)*len(z))
+            xx, yy, zz = np.ix_(x, y, z)
+            return np.exp(-(xx**2 + yy**2 + zz**2)).astype(DTYPE)
+        surface, = isosurface([-2.4]*3, [2.4]*3, .05, [.2], blob, np.eye(3), 'blob', method='adaptive',
+                              rough_resolution=.6, units_per_angstrom=1.)
+        # The first call samples the 8³ rough lattice. Each block then goes directly to 0.05 Å.
+        np.testing.assert_allclose(spacings[1:], .05, rtol=1e-4)
+        self.assertEqual(set(sizes[1:]), {13**3})
+        self.assertLessEqual(len(sizes), 1 + 8**3)
+        radius = np.linalg.norm(np.asarray(surface['triangles']).reshape(-1, 3), axis=1)
+        np.testing.assert_allclose(radius, np.sqrt(np.log(5)), atol=2e-3)
+
+    def test_two_refinement_passes_end_at_the_requested_spacing(self):
+        spacings = []
+        def blob(x, y, z):
+            spacings.append(max(np.diff(axis).max() for axis in (x, y, z)))
+            xx, yy, zz = np.ix_(x, y, z)
+            return np.exp(-4*(xx**2 + yy**2 + zz**2)).astype(DTYPE)
+        isosurface([-1.2]*3, [1.2]*3, .03, [.2], blob, np.eye(3), 'blob', method='adaptive',
+                   rough_resolution=.6, units_per_angstrom=1.)
+        # 20 is split into 5 × 4. Using 16 first would need a second pass to 0.019 Å.
+        np.testing.assert_allclose(np.unique(np.round(spacings, 4)), [.03, .12, .6])
+
+    def test_block_roundoff_leaves_no_gaps_on_edges_along_the_surface(self):
+        # A gently bent sheet closed far away: many grid edges run almost parallel to it,
+        # so rounding shared samples differently in each block moves crossings visibly.
+        rng = np.random.default_rng(1)
+        def field(x, y, z):
+            xx, yy, zz = np.ix_(x, y, z)
+            values = 1 - ((xx/2.1)**4 + (yy/2.1)**4 + (zz/1.013)**4)
+            return (values + rng.uniform(-3e-7, 3e-7, values.shape)).astype(DTYPE)
+        for spacing in (.1, .05):
+            surface, = isosurface([-2.4]*3, [2.4]*3, spacing, [.2], field, np.eye(3), 'sheet', method='adaptive',
+                                  rough_resolution=.6, units_per_angstrom=1.)
+            _, faces = index_field_triangles(surface['triangles'], spacing)
+            edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+            _, incidence = np.unique(edges, axis=0, return_counts=True)
+            with self.subTest(spacing=spacing):
+                self.assertGreater(len(faces), 1000)
+                self.assertEqual(np.count_nonzero(incidence != 2), 0)
 
     def test_no_crossing(self):
         def zero_box(xvals, yvals, zvals):
@@ -190,6 +256,119 @@ class TestIsosurfaceDispatch(unittest.TestCase):
         assert len(adaptive[0]["triangles"]) > 0
 
 
+class TestSurfaceNormals(unittest.TestCase):
+    def test_both_signs_face_away_from_their_lobes(self):
+        # One positive and one negative Gaussian, so each level encloses a single lobe.
+        def field(x, y, z):
+            xx, yy, zz = np.ix_(x, y, z)
+            return (np.exp(-((xx-1)**2 + yy**2 + zz**2)*2) - np.exp(-((xx+1)**2 + yy**2 + zz**2)*2)).astype(DTYPE)
+        def volume(surface):
+            a, b, c = np.moveaxis(np.asarray(surface['triangles'], dtype=float), 1, 0)
+            return np.einsum('ij,ij->', a, np.cross(b, c)) / 6
+        axis = np.linspace(-3, 3, 41, dtype=DTYPE)
+        step = np.eye(3) * (axis[1] - axis[0])
+        mirrored = step * [1, 1, -1]
+        grid = field(axis, axis, axis)
+        surfaces = {method: isosurface([-3]*3, [3]*3, .15, [.3, -.3], field, np.eye(3), 'lobes',
+                                       method=method, units_per_angstrom=1.)
+                    for method in ('simple', 'adaptive', 'tiled')}
+        surfaces['cube'] = cube_isosurface(grid, np.full(3, -3.), step, [.3, -.3])
+        surfaces['left-handed cube'] = cube_isosurface(grid, np.array([-3., -3., 3.]), mirrored, [.3, -.3])
+        expected = 4/3*np.pi*(-np.log(.3)/2)**1.5
+        for method, pair in surfaces.items():
+            for surface in pair:
+                with self.subTest(method=method, level=surface['isovalue']):
+                    self.assertAlmostEqual(volume(surface), expected, delta=.03*expected)
+
+
+class TestIndexedTriangles(unittest.TestCase):
+    @staticmethod
+    def reference(triangles, tolerance):
+        """Compare every pair of vertices, following the documented rules literally."""
+        points = np.asarray(triangles, dtype=DTYPE).reshape(-1, 3)
+        vertices = sorted({p.tobytes() for p in points})
+        coords = np.array([np.frombuffer(v, dtype=DTYPE) for v in vertices], dtype=float)
+        kept = list(range(len(vertices)))
+        for i in range(len(vertices)):
+            for j in range(i + 1, len(vertices)):
+                if kept[i] == i and kept[j] == j and np.linalg.norm(coords[i] - coords[j]) <= tolerance:
+                    kept[j] = i
+        number = {v: kept[i] for i, v in enumerate(vertices)}
+        faces, seen = [], set()
+        for face in np.reshape([number[p.tobytes()] for p in points], (-1, 3)).tolist():
+            if len(set(face)) == 3 and frozenset(face) not in seen:
+                seen.add(frozenset(face))
+                faces.append(face)
+        used = sorted({v for face in faces for v in face})
+        return coords[used].astype(DTYPE), np.reshape([used.index(v) for face in faces for v in face], (-1, 3))
+
+    def test_matches_a_comparison_of_every_pair(self):
+        rng = np.random.default_rng(8)
+        tolerance = surface_geometry.field_weld_distance(1000.)  # 0.1
+        merged = 0
+        for trial in range(12):
+            # Points on a coarse lattice share coordinates. Jitter gives chains of near
+            # neighbors around the tolerance, and signed zeros differ only in one bit.
+            corners = rng.integers(-1, 2, size=(40, 3, 3)) * rng.choice([1., -0.], size=(40, 3, 3))
+            jitter = rng.choice([0., .04, .07, .11], size=(40, 3, 1)) * rng.choice([-1, 1], size=(40, 3, 3))
+            triangles = (corners + jitter).astype(DTYPE)
+            triangles = np.concatenate((triangles, triangles[:5, ::-1], triangles[5:8]))
+            vertices, faces = self.reference(triangles, tolerance)
+            merged += len({p.tobytes() for p in triangles.reshape(-1, 3)}) - len(vertices)
+            # Projecting onto z gives many different points the same height.
+            for direction in (surface_geometry._OBLIQUE, np.array([0., 0., 1.])):
+                with self.subTest(trial=trial, direction=direction), \
+                     patch.object(surface_geometry, '_OBLIQUE', direction):
+                    actual = index_field_triangles(triangles, 1000.)
+                    np.testing.assert_array_equal(actual[0], vertices)
+                    np.testing.assert_array_equal(actual[1], faces)
+                    self.assertEqual((actual[0].dtype, actual[1].dtype), (np.float32, np.int32))
+        self.assertGreater(merged, 100)
+
+    def test_empty_and_fully_collapsed_input(self):
+        for triangles in ([], np.empty((0, 3, 3)), np.zeros((4, 3, 3))):
+            vertices, faces = index_field_triangles(triangles, .05)
+            self.assertEqual((vertices.shape, faces.shape), ((0, 3), (0, 3)))
+
+
+class TestTiledThreads(unittest.TestCase):
+    def setUp(self):
+        from molecular_blender.importers import molecule_from_file
+        from molecular_blender.orbitals import MOData
+        model = MOData.from_dict(molecule_from_file(os.path.join(EXAMPLES, 'water-sto-3g.molden'), {}))
+        self.field = model.scalar_field(model.homo())
+        if not hasattr(self.field.evaluator, 'lattice'):
+            self.skipTest('requires the compiled orbital evaluator')
+
+    def surfaces(self, threads):
+        with patch.object(isosurfaces, '_thread_count', return_value=threads):
+            return [np.asarray(s['triangles']) for s in field_isosurface(self.field, [.05, -.05], .08)]
+
+    def test_mesh_does_not_depend_on_threads_or_block_sampling(self):
+        expected = self.surfaces(1)
+        for actual in (self.surfaces(2), self.surfaces(4)):
+            for a, b in zip(actual, expected):
+                self.assertGreater(len(b), 0)
+                np.testing.assert_array_equal(a, b)
+        # Fields without a lattice sample the same tiles through grid().
+        with patch.object(self.field, 'block_sampler', return_value=None):
+            for a, b in zip(self.surfaces(4), expected):
+                np.testing.assert_allclose(a, b, atol=1e-5)
+
+    def test_error_in_a_thread_reaches_the_caller(self):
+        def block(start, stop):
+            raise MemoryError('tile')
+        with patch.object(self.field, 'block_sampler', return_value=block), self.assertRaisesRegex(MemoryError, 'tile'):
+            self.surfaces(4)
+
+    def test_interactive_blender_runs_no_threads(self):
+        for background, expected in ((False, 1), (True, 4)):
+            bpy = SimpleNamespace(app=SimpleNamespace(background=background))
+            with self.subTest(background=background), patch.dict(sys.modules, bpy=bpy), \
+                 patch.object(os, 'cpu_count', return_value=12):
+                self.assertEqual(isosurfaces._thread_count(), expected)
+
+
 class TestMoldenIsosurface(unittest.TestCase):
     def test_small_orbital(self):
         from molecular_blender.importers import molecule_from_file
@@ -204,7 +383,6 @@ class TestMoldenIsosurface(unittest.TestCase):
 
 class TestSurfaceResolution(unittest.TestCase):
     def test_orbital_dispatch_spacing_and_analytic_radius(self):
-        from types import SimpleNamespace
         for method in ('simple', 'adaptive'):
             with self.subTest(method=method):
                 spacings = []
@@ -231,7 +409,6 @@ class TestSurfaceResolution(unittest.TestCase):
                     self.assertGreater(len(spacings), 1)
 
     def test_default_orbital_grid_finds_isolated_lobes_with_no_coarse_crossings(self):
-        from types import SimpleNamespace
         def field(x, y, z):
             xx, yy, zz = np.ix_(x - .15, y + .09, z - .32)
             return yy * np.exp(-36*(xx**2 + yy**2 + zz**2))

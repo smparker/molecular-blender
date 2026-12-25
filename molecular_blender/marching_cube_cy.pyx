@@ -1,5 +1,4 @@
 #distutils: language = c++
-#cython: profile=True
 #cython: cdivision=True
 # -*- coding: utf-8 -*-
 #
@@ -32,6 +31,7 @@ from numpy cimport ndarray
 
 from libcpp.vector cimport vector as vector
 from libc.math cimport sqrt, exp, fabs
+from libc.string cimport memcpy
 
 DTYPE = np.float32
 ctypedef np.float32_t DTYPE_t
@@ -345,7 +345,6 @@ cdef struct box:
     point p1
 
 ctypedef vector[triangle] triangle_vec
-ctypedef vector[triangle_vec] iso_triangles
 
 @cython.boundscheck(CYDEBUG)
 @cython.wraparound(CYDEBUG)
@@ -444,108 +443,85 @@ cdef bint active_box(const DTYPE_t* cornervalues, const int niso, const DTYPE_t*
     return False
 
 
-@cython.boundscheck(CYDEBUG)
-@cython.wraparound(CYDEBUG)
-@cython.initializedcheck(CYDEBUG)
-@cython.nonecheck(CYDEBUG)
 def marching_cube_box(data, isovalues):
     """Legacy list-of-triangles interface."""
     return [triangles.tolist() for triangles in marching_cube_arrays(data, isovalues)]
 
 
+@cython.boundscheck(CYDEBUG)
+@cython.wraparound(CYDEBUG)
+@cython.initializedcheck(CYDEBUG)
+@cython.nonecheck(CYDEBUG)
+cdef int contour_level(const DTYPE_t* data, Py_ssize_t nx, Py_ssize_t ny, Py_ssize_t nz,
+        float isolevel, triangle_vec* tri_list) except -1 nogil:
+    """Append the triangles of one level, reading samples in memory order."""
+    cdef Py_ssize_t ix, iy, iz
+    # Four neighboring z columns, in the corner order used by polygonise.
+    cdef const DTYPE_t* c0
+    cdef const DTYPE_t* c1
+    cdef const DTYPE_t* c2
+    cdef const DTYPE_t* c3
+    cdef int lower, upper
+    cdef DTYPE_t cornervalues[8]
+    cdef DTYPE_t cornerpos[24]
+
+    for ix in range(nx-1):
+        for iy in range(ny-1):
+            c0 = data + (ix*ny + iy)*nz
+            c1 = c0 + nz
+            c3 = c0 + ny*nz
+            c2 = c3 + nz
+            lower = (c0[0] < isolevel) | (c1[0] < isolevel) << 1 | (c2[0] < isolevel) << 2 | (c3[0] < isolevel) << 3
+            for iz in range(nz-1):
+                upper = ((c0[iz+1] < isolevel) | (c1[iz+1] < isolevel) << 1
+                         | (c2[iz+1] < isolevel) << 2 | (c3[iz+1] < isolevel) << 3)
+                # Most cells lie entirely on one side. Skip them before gathering corners.
+                if lower == upper and (lower == 0 or lower == 15):
+                    continue
+                lower = upper
+
+                cornervalues[0], cornervalues[4] = c0[iz], c0[iz+1]
+                cornervalues[1], cornervalues[5] = c1[iz], c1[iz+1]
+                cornervalues[2], cornervalues[6] = c2[iz], c2[iz+1]
+                cornervalues[3], cornervalues[7] = c3[iz], c3[iz+1]
+
+                cornerpos[0*3+0] = cornerpos[1*3+0] = cornerpos[4*3+0] = cornerpos[5*3+0] = ix
+                cornerpos[2*3+0] = cornerpos[3*3+0] = cornerpos[6*3+0] = cornerpos[7*3+0] = ix + 1
+                cornerpos[0*3+1] = cornerpos[3*3+1] = cornerpos[4*3+1] = cornerpos[7*3+1] = iy
+                cornerpos[1*3+1] = cornerpos[2*3+1] = cornerpos[5*3+1] = cornerpos[6*3+1] = iy + 1
+                cornerpos[0*3+2] = cornerpos[1*3+2] = cornerpos[2*3+2] = cornerpos[3*3+2] = iz
+                cornerpos[4*3+2] = cornerpos[5*3+2] = cornerpos[6*3+2] = cornerpos[7*3+2] = iz + 1
+
+                polygonise(tri_list, &cornervalues[0], &cornerpos[0], isolevel)
+    return 0
+
+
+@cython.boundscheck(CYDEBUG)
+@cython.wraparound(CYDEBUG)
+@cython.initializedcheck(CYDEBUG)
+@cython.nonecheck(CYDEBUG)
 def marching_cube_arrays(ndarray[DTYPE_t, ndim=3, mode="c"] data not None, object isovalues):
     """Return one contiguous (triangles, corners, xyz) array per contour."""
     cdef Py_ssize_t nx = data.shape[0]
     cdef Py_ssize_t ny = data.shape[1]
     cdef Py_ssize_t nz = data.shape[2]
-
-    cdef int niso = len(isovalues)
-    cdef int iiso
-    cdef vector[float] isovals
-    for iiso in range(niso):
-        isovals.push_back(isovalues[iiso])
-
-    cdef DTYPE_t cornervalues[8]
-    cdef DTYPE_t cornerpos[24]
-
-    cdef iso_triangles c_triangles = iso_triangles(niso)
-
-    cdef Py_ssize_t ix, iy, iz
-    cdef Py_ssize_t ix2, iy2, iz2
-    cdef float x, y, z
-    cdef float x2, y2, z2
-
-    for iz in range(nz-1):
-        iz2 = iz + 1
-        for ix in range(nx-1):
-            ix2 = ix + 1
-            for iy in range(ny-1):
-                iy2 = iy + 1
-
-                cornervalues[0] = data[ix ,iy ,iz ]
-                cornervalues[1] = data[ix ,iy2,iz ]
-                cornervalues[2] = data[ix2,iy2,iz ]
-                cornervalues[3] = data[ix2,iy ,iz ]
-                cornervalues[4] = data[ix ,iy ,iz2]
-                cornervalues[5] = data[ix ,iy2,iz2]
-                cornervalues[6] = data[ix2,iy2,iz2]
-                cornervalues[7] = data[ix2,iy ,iz2]
-
-                x = <float>(ix)
-                y = <float>(iy)
-                z = <float>(iz)
-
-                x2 = <float>(ix2)
-                y2 = <float>(iy2)
-                z2 = <float>(iz2)
-
-                cornerpos[0*3+0] =  x
-                cornerpos[0*3+1] =  y
-                cornerpos[0*3+2] =  z
-
-                cornerpos[1*3+0] =  x
-                cornerpos[1*3+1] = y2
-                cornerpos[1*3+2] =  z
-
-                cornerpos[2*3+0] = x2
-                cornerpos[2*3+1] = y2
-                cornerpos[2*3+2] =  z
-
-                cornerpos[3*3+0] = x2
-                cornerpos[3*3+1] =  y
-                cornerpos[3*3+2] =  z
-
-                cornerpos[4*3+0] =  x
-                cornerpos[4*3+1] =  y
-                cornerpos[4*3+2] = z2
-
-                cornerpos[5*3+0] =  x
-                cornerpos[5*3+1] = y2
-                cornerpos[5*3+2] = z2
-
-                cornerpos[6*3+0] = x2
-                cornerpos[6*3+1] = y2
-                cornerpos[6*3+2] = z2
-
-                cornerpos[7*3+0] = x2
-                cornerpos[7*3+1] =  y
-                cornerpos[7*3+2] = z2
-
-                for iiso in range(niso):
-                    polygonise(&c_triangles[iiso], &cornervalues[0], &cornerpos[0], isovals[iiso])
+    cdef const DTYPE_t* values = <const DTYPE_t*> np.PyArray_DATA(data)
+    cdef float isolevel
+    cdef triangle_vec triangles
+    cdef ndarray[DTYPE_t, ndim=3, mode="c"] coords
 
     tri_list = []
-    cdef Py_ssize_t ntriangles, itri
-    cdef ndarray[DTYPE_t, ndim=3] coords
-    cdef triangle t
-    for iiso in range(niso):
-        ntriangles = c_triangles[iiso].size()
-        coords = np.empty((ntriangles, 3, 3), dtype=DTYPE)
-        for itri in range(ntriangles):
-            t = c_triangles[iiso][itri]
-            coords[itri,0,0], coords[itri,0,1], coords[itri,0,2] = t.p0.x, t.p0.y, t.p0.z
-            coords[itri,1,0], coords[itri,1,1], coords[itri,1,2] = t.p1.x, t.p1.y, t.p1.z
-            coords[itri,2,0], coords[itri,2,1], coords[itri,2,2] = t.p2.x, t.p2.y, t.p2.z
+    for isovalue in isovalues:
+        isolevel = isovalue
+        triangles.clear()
+        # Pointer arithmetic below needs at least one cell.
+        if nx > 1 and ny > 1 and nz > 1:
+            with nogil:
+                contour_level(values, nx, ny, nz, isolevel, &triangles)
+        coords = np.empty((triangles.size(), 3, 3), dtype=DTYPE)
+        if triangles.size():
+            # A triangle is nine consecutive floats, just like a row of coords.
+            memcpy(np.PyArray_DATA(coords), triangles.data(), triangles.size() * sizeof(triangle))
         tri_list.append(coords)
     return tri_list
 

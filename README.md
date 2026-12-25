@@ -364,6 +364,8 @@ Surface calculations started from the import dialog run in a separate background
 Blender process. Escape stops that process, clears progress, and discards its
 results; the already imported atoms and bonds remain available. Deleting the
 molecule, opening another file, or disabling the addon also stops pending work.
+Orbital surfaces use up to four CPU threads there and in background scripts, but
+none inside an open Blender window.
 The synchronous `BlendMolecule` Python API continues to finish before returning.
 
 New imports store a versioned molecule record in the `.blend`: source path,

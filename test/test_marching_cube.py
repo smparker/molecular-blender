@@ -180,6 +180,23 @@ class TestNativeGridBuffers(unittest.TestCase):
             np.testing.assert_array_equal(array, np.asarray(legacy).reshape(-1, 3, 3))
         self.assertEqual(arrays[1].shape, (0, 3, 3))
 
+    def test_native_and_python_meshers_emit_the_same_triangles(self):
+        # Every corner sign pattern occurs in this noise, including cells on the grid boundary.
+        grid = np.random.default_rng(3).normal(size=(9, 8, 7)).astype(DTYPE)
+        levels = [0., .4, -.4]
+        def ordered(triangles):
+            rows = np.asarray(triangles, dtype=float).reshape(-1, 9).round(4)
+            return rows[np.lexsort(rows.T[::-1])]
+        for native, python in zip(mc_cy.marching_cube_arrays(grid, levels), mc_py.marching_cube_box(grid, levels)):
+            self.assertGreater(len(native), 100)
+            np.testing.assert_allclose(ordered(native), ordered(python), atol=2e-4)
+
+    def test_grids_without_cells_give_no_triangles(self):
+        for shape in ((1, 4, 4), (4, 1, 4), (4, 4, 1), (0, 4, 4), (4, 0, 4), (4, 4, 0)):
+            with self.subTest(shape=shape):
+                triangles, = mc_cy.marching_cube_arrays(np.ones(shape, dtype=DTYPE), [.5])
+                self.assertEqual(triangles.shape, (0, 3, 3))
+
     def test_outline_checks_axis_sizes_and_empty_levels(self):
         grid = np.zeros((2, 2, 2), dtype=DTYPE)
         axis = np.arange(2, dtype=DTYPE)

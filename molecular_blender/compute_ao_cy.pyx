@@ -1,6 +1,5 @@
 #distutils: language = c++
 #cython: cdivision = True
-#cython: profile = True
 # -*- coding: utf-8 -*-
 #
 #  Molecular Blender
@@ -34,6 +33,7 @@ cimport numpy as np
 
 from numpy cimport ndarray
 from libc.math cimport sqrt, exp, fabs, ceil
+from libcpp.vector cimport vector
 
 DTYPE = np.float32
 ctypedef np.float32_t DTYPE_t
@@ -521,153 +521,79 @@ def gaussian_overlap(axyz, aexp, apoly, bxyz, bexp, bpoly):
 @cython.wraparound(CYDEBUG)
 @cython.initializedcheck(CYDEBUG)
 @cython.nonecheck(CYDEBUG)
-cdef void add_box_values(Shell shell,
-        Py_ssize_t nx, const DTYPE_t* xx,
-        Py_ssize_t ny, const DTYPE_t* yy,
-        Py_ssize_t nz, const DTYPE_t* zz,
-        DTYPE_t* coeff,
-        DTYPE_t* target,
-        float logmxcoeff, const Interval* bounds, DTYPE_t* scratch) noexcept nogil:
-    cdef float X = shell.X
-    cdef float Y = shell.Y
-    cdef float Z = shell.Z
+cdef void z_polynomial(int l, const DTYPE_t* k, float x, float y, float* c) noexcept nogil:
+    """Collect one shell's angular part at fixed x and y into powers of z: sum of c[n] z^n.
 
-    cdef float logthresh = shell.logthr + shell.screen_log_weight * logmxcoeff
+    k holds the AO coefficients in molden_shorder.
+    """
+    cdef float sqrt3 = 1.7320508075688772
+    cdef float sqrt5 = 2.23606797749979
+    cdef float sqrt15 = 3.872983346207417
+    cdef float sqrt_35_5 = 2.6457513110645907
+    cdef float sqrt_35_3 = 3.415650255319866
+    cdef float sqrt_35_1 = 5.916079783099616
+    if l == 0:
+        c[0] = k[0]
+    elif l == 1:
+        c[0] = k[0]*x + k[1]*y
+        c[1] = k[2]
+    elif l == 2:
+        c[0] = k[0]*x*x + k[1]*y*y + k[3]*x*y*sqrt3
+        c[1] = (k[4]*x + k[5]*y)*sqrt3
+        c[2] = k[2]
+    elif l == 3:
+        c[0] = k[0]*x*x*x + k[1]*y*y*y + (k[3]*x*y*y + k[4]*x*x*y)*sqrt5
+        c[1] = (k[5]*x*x + k[8]*y*y)*sqrt5 + k[9]*x*y*sqrt15
+        c[2] = (k[6]*x + k[7]*y)*sqrt5
+        c[3] = k[2]
+    else:
+        c[0] = k[0]*x*x*x*x + k[1]*y*y*y*y + (k[3]*x*x*x*y + k[5]*y*y*y*x)*sqrt_35_5 + k[9]*x*x*y*y*sqrt_35_3
+        c[1] = (k[4]*x*x*x + k[6]*y*y*y)*sqrt_35_5 + (k[12]*x*x*y + k[13]*y*y*x)*sqrt_35_1
+        c[2] = (k[10]*x*x + k[11]*y*y)*sqrt_35_3 + k[14]*x*y*sqrt_35_1
+        c[3] = (k[7]*x + k[8]*y)*sqrt_35_5
+        c[4] = k[2]
 
-    cdef Py_ssize_t ix
-    cdef Py_ssize_t iy
+
+@cython.boundscheck(CYDEBUG)
+@cython.wraparound(CYDEBUG)
+@cython.initializedcheck(CYDEBUG)
+@cython.nonecheck(CYDEBUG)
+cdef void add_row(int l, const float* c, const DTYPE_t* radial, const DTYPE_t* dz,
+        Py_ssize_t first, Py_ssize_t last, DTYPE_t* target) noexcept nogil:
+    """Add radial(z) times the angular polynomial. Each loop is simple enough to vectorize."""
     cdef Py_ssize_t iz
-    cdef Py_ssize_t iexp
+    cdef float c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3], c4 = c[4]
+    if l == 0:
+        for iz in range(first, last):
+            target[iz] += radial[iz]*c0
+    elif l == 1:
+        for iz in range(first, last):
+            target[iz] += radial[iz]*(c0 + dz[iz]*c1)
+    elif l == 2:
+        for iz in range(first, last):
+            target[iz] += radial[iz]*(c0 + dz[iz]*(c1 + dz[iz]*c2))
+    elif l == 3:
+        for iz in range(first, last):
+            target[iz] += radial[iz]*(c0 + dz[iz]*(c1 + dz[iz]*(c2 + dz[iz]*c3)))
+    else:
+        for iz in range(first, last):
+            target[iz] += radial[iz]*(c0 + dz[iz]*(c1 + dz[iz]*(c2 + dz[iz]*(c3 + dz[iz]*c4))))
 
-    cdef Py_ssize_t nexp = shell.exponent_view.shape[0]
 
-    cdef int l = shell.l
+@cython.boundscheck(CYDEBUG)
+@cython.wraparound(CYDEBUG)
+@cython.initializedcheck(CYDEBUG)
+@cython.nonecheck(CYDEBUG)
+cdef void fill_factors(DTYPE_t* table, const DTYPE_t* axis, Py_ssize_t n, float center,
+        const DTYPE_t* exponents, Py_ssize_t nprimitives) noexcept nogil:
+    """Tabulate exp(-a d^2) along one axis, one row per primitive."""
+    cdef Py_ssize_t i, iexp
+    cdef float d
+    for iexp in range(nprimitives):
+        for i in range(n):
+            d = axis[i] - center
+            table[iexp*n + i] = exp(-exponents[iexp]*d*d)
 
-    cdef float min_x = distance_to_interval(X, bounds[0])
-    cdef float min_y = distance_to_interval(Y, bounds[1])
-    cdef float min_z = distance_to_interval(Z, bounds[2])
-    cdef float min_rr = min_x*min_x + min_y*min_y + min_z*min_z
-    if min_rr >= logthresh:
-        return
-
-    cdef float sqrt3 = sqrt(3.0)
-    cdef float sqrt5 = sqrt(5.0)
-    cdef float sqrt15 = sqrt(15.0)
-    cdef float sqrt_35_5 = sqrt(35.0/5.0)
-    cdef float sqrt_35_3 = sqrt(35.0/3.0)
-    cdef float sqrt_35_1 = sqrt(35.0/1.0)
-
-    cdef float dx, dy, dz, radial, radial_xy, angular_xy, angular_z
-    cdef Py_ssize_t ixyz
-
-    cdef const DTYPE_t* denormed_coeffs = &shell.radial_view[0]
-    cdef const DTYPE_t* exponents = &shell.exponent_view[0]
-
-    cdef DTYPE_t* expxx = scratch
-    cdef DTYPE_t* expyy = expxx + nexp
-    cdef DTYPE_t* expzz = expyy + ny*nexp
-
-    cdef float xthresh, ythresh, zthresh
-
-    for iy in range(ny):
-        dy = yy[iy] - Y
-        for iexp in range(nexp):
-            expyy[iy*nexp + iexp] = exp(-exponents[iexp]*dy*dy)
-
-    for iz in range(nz):
-        dz = zz[iz] - Z
-        for iexp in range(nexp):
-            expzz[iz*nexp + iexp] = exp(-exponents[iexp]*dz*dz)
-
-    for ix in range(nx):
-        dx = xx[ix] - X
-
-        xthresh = dx * dx + min_y*min_y + min_z*min_z
-        if xthresh > logthresh:
-            continue
-
-        for iexp in range(nexp):
-            expxx[iexp] = exp(-exponents[iexp] * dx*dx) * denormed_coeffs[iexp]
-
-        for iy in range(ny):
-            dy = yy[iy] - Y
-
-            ythresh = dx * dx + dy * dy + min_z*min_z
-            if ythresh > logthresh:
-                continue
-
-            # Most outer s and p shells have one primitive. Factor the x/y terms
-            # once per row so the inner loop walks contiguous z samples.
-            if nexp == 1 and l <= 1:
-                radial_xy = expxx[0] * expyy[iy]
-                angular_xy = coeff[0] if l == 0 else coeff[0] * dx + coeff[1] * dy
-                angular_z = 0 if l == 0 else coeff[2]
-                for iz in range(nz):
-                    dz = zz[iz] - Z
-                    if dx * dx + dy * dy + dz * dz < logthresh:
-                        target[(ix*ny + iy)*nz + iz] += (radial_xy * expzz[iz]) * (angular_xy + angular_z * dz)
-                continue
-
-            for iz in range(nz):
-                dz = zz[iz] - Z
-
-                zthresh = dx * dx + dy * dy + dz*dz
-                if zthresh >= logthresh:
-                    continue
-
-                ixyz = iz + iy*nz + ix*nz*ny
-
-                radial = 0.0
-                for iexp in range(nexp):
-                    radial += expxx[iexp] * expyy[iy*nexp + iexp] * expzz[iz*nexp + iexp]
-
-                if l == 0:
-                    target[ixyz] += radial * coeff[0]
-                elif l == 1:
-                    target[ixyz] += radial * (
-                              coeff[0] * dx
-                            + coeff[1] * dy
-                            + coeff[2] * dz)
-                elif l == 2:
-                    target[ixyz] += radial * (
-                              coeff[0] * dx*dx
-                            + coeff[1] * dy*dy
-                            + coeff[2] * dz*dz
-                            + coeff[3] * dx*dy * sqrt3
-                            + coeff[4] * dx*dz * sqrt3
-                            + coeff[5] * dy*dz * sqrt3
-                            )
-                elif l == 3:
-                    target[ixyz] += radial * (
-                              coeff[0] * dx*dx*dx
-                            + coeff[1] * dy*dy*dy
-                            + coeff[2] * dz*dz*dz
-                            + coeff[3] * dx*dy*dy * sqrt5
-                            + coeff[4] * dx*dx*dy * sqrt5
-                            + coeff[5] * dx*dx*dz * sqrt5
-                            + coeff[6] * dx*dz*dz * sqrt5
-                            + coeff[7] * dy*dz*dz * sqrt5
-                            + coeff[8] * dy*dy*dz * sqrt5
-                            + coeff[9] * dx*dy*dz * sqrt15
-                            )
-                elif l == 4:
-                    target[ixyz] += radial * (
-                              coeff[0] * dx*dx*dx*dx
-                            + coeff[1] * dy*dy*dy*dy
-                            + coeff[2] * dz*dz*dz*dz
-                            + coeff[3] * dx*dx*dx*dy * sqrt_35_5
-                            + coeff[4] * dx*dx*dx*dz * sqrt_35_5
-                            + coeff[5] * dy*dy*dy*dx * sqrt_35_5
-                            + coeff[6] * dy*dy*dy*dz * sqrt_35_5
-                            + coeff[7] * dz*dz*dz*dx * sqrt_35_5
-                            + coeff[8] * dz*dz*dz*dy * sqrt_35_5
-                            + coeff[9] * dx*dx*dy*dy * sqrt_35_3
-                            + coeff[10] * dx*dx*dz*dz * sqrt_35_3
-                            + coeff[11] * dy*dy*dz*dz * sqrt_35_3
-                            + coeff[12] * dx*dx*dy*dz * sqrt_35_1
-                            + coeff[13] * dy*dy*dx*dz * sqrt_35_1
-                            + coeff[14] * dz*dz*dx*dy * sqrt_35_1
-                            )
 
 @cython.boundscheck(CYDEBUG)
 @cython.wraparound(CYDEBUG)
@@ -827,7 +753,6 @@ cdef class OrbitalCalculater:
     cdef object coeff
     cdef DTYPE_t[:] logmxcoeff
     cdef Py_ssize_t nshells
-    cdef Py_ssize_t max_primitives
     cdef DTYPE_t[::1] _coeff_c
 
     def __init__(self, shells, coeff):
@@ -837,7 +762,6 @@ cdef class OrbitalCalculater:
         self._coeff_c = self.coeff
         self.shells = checked_shells(shells, len(self.coeff))
         self.nshells = len(self.shells)
-        self.max_primitives = max((<Shell>sh).exponent_view.shape[0] for sh in self.shells)
 
         # use very small number to replace zeros
         self.logmxcoeff = np.log(np.array([
@@ -881,33 +805,11 @@ cdef class OrbitalCalculater:
             ndarray[DTYPE_t, ndim=1] zvals):
         if xvals is None or yvals is None or zvals is None:
             raise ValueError("Expected three grid axes")
-        cdef Py_ssize_t nshells = self.nshells
-        cdef Py_ssize_t ish, nx, ny, nz
+        return self.lattice(xvals, yvals, zvals).block((0, 0, 0), (len(xvals), len(yvals), len(zvals)))
 
-        nx = len(xvals)
-        ny = len(yvals)
-        nz = len(zvals)
-
-        cdef ndarray[DTYPE_t, ndim=3, mode="c"] out = np.zeros([nx, ny, nz], dtype=DTYPE)
-        cdef DTYPE_t[::1] coeff_view = self._coeff_c
-
-        if not out.size:
-            return out
-        xvals = np.ascontiguousarray(xvals)
-        yvals = np.ascontiguousarray(yvals)
-        zvals = np.ascontiguousarray(zvals)
-        cdef Interval bounds[3]
-        bounds[0] = axis_bounds(&xvals[0], nx)
-        bounds[1] = axis_bounds(&yvals[0], ny)
-        bounds[2] = axis_bounds(&zvals[0], nz)
-        cdef ndarray[DTYPE_t, ndim=2] scratch = np.empty((ny + nz + 1, self.max_primitives), dtype=DTYPE)
-        cdef Shell sh
-        for ish in range(nshells):
-            sh = self.shells[ish]
-            add_box_values(sh, nx, &xvals[0], ny, &yvals[0], nz, &zvals[0],
-                           &coeff_view[sh.start], &out[0,0,0], self.logmxcoeff[ish], bounds, &scratch[0,0])
-
-        return out
+    def lattice(self, xvals, yvals, zvals):
+        """Prepare this orbital for evaluation in blocks of one rectilinear grid."""
+        return OrbitalLattice(self, xvals, yvals, zvals)
 
     def isovalue_containing_proportion(self, values=[0.90], resolution=0.2*ang2bohr, box=None):
         if box is None:
@@ -922,6 +824,152 @@ cdef class OrbitalCalculater:
         boxvalues = self.box_values(xvals, yvals, zvals).reshape(-1)
 
         return isovalue_containing_proportion(values, boxvalues, dV)
+
+ctypedef struct LatticeShell:
+    float X, Y, Z
+    float cutoff        # squared radius beyond which the shell is negligible
+    int l
+    Py_ssize_t start    # first AO coefficient
+    Py_ssize_t row      # first primitive in the factor tables
+    Py_ssize_t nprimitives
+
+
+cdef class OrbitalLattice:
+    """One orbital on a fixed rectilinear grid.
+
+    Every Gaussian is a product of x, y and z factors. They are tabulated once for
+    the whole grid, so a block only forms products. Nothing changes after
+    construction, and block() releases the GIL: threads can share a lattice.
+    """
+    cdef DTYPE_t[::1] coeff, x, y, z
+    cdef DTYPE_t[:, ::1] xfactors, yfactors, zfactors
+    cdef vector[LatticeShell] shells
+
+    @cython.boundscheck(CYDEBUG)
+    @cython.wraparound(CYDEBUG)
+    @cython.initializedcheck(CYDEBUG)
+    @cython.nonecheck(CYDEBUG)
+    def __cinit__(self, OrbitalCalculater orbital not None, xvals, yvals, zvals):
+        # Keep private copies, since the tables only match these axes.
+        self.x = np.array(xvals, dtype=DTYPE)
+        self.y = np.array(yvals, dtype=DTYPE)
+        self.z = np.array(zvals, dtype=DTYPE)
+        self.coeff = orbital._coeff_c
+        cdef Py_ssize_t nx = self.x.shape[0], ny = self.y.shape[0], nz = self.z.shape[0]
+        if not (nx and ny and nz):
+            return
+        cdef Interval xbounds = axis_bounds(&self.x[0], nx)
+        cdef Interval ybounds = axis_bounds(&self.y[0], ny)
+        cdef Interval zbounds = axis_bounds(&self.z[0], nz)
+        cdef Py_ssize_t ish, iexp, ix, nprimitives = 0
+        cdef float dx, dy, dz
+        cdef LatticeShell item
+        cdef Shell sh
+        owners = []
+        for ish in range(orbital.nshells):
+            sh = orbital.shells[ish]
+            item.X, item.Y, item.Z = sh.X, sh.Y, sh.Z
+            item.cutoff = sh.logthr + sh.screen_log_weight * orbital.logmxcoeff[ish]
+            dx = distance_to_interval(sh.X, xbounds)
+            dy = distance_to_interval(sh.Y, ybounds)
+            dz = distance_to_interval(sh.Z, zbounds)
+            if dx*dx + dy*dy + dz*dz >= item.cutoff:
+                continue
+            item.l, item.start = sh.l, sh.start
+            item.row, item.nprimitives = nprimitives, sh.exponent_view.shape[0]
+            nprimitives += item.nprimitives
+            self.shells.push_back(item)
+            owners.append(sh)
+        if not owners:
+            return
+        self.xfactors = np.empty((nprimitives, nx), dtype=DTYPE)
+        self.yfactors = np.empty((nprimitives, ny), dtype=DTYPE)
+        self.zfactors = np.empty((nprimitives, nz), dtype=DTYPE)
+        for ish in range(len(owners)):
+            sh, item = owners[ish], self.shells[ish]
+            fill_factors(&self.xfactors[item.row, 0], &self.x[0], nx, item.X, &sh.exponent_view[0], item.nprimitives)
+            fill_factors(&self.yfactors[item.row, 0], &self.y[0], ny, item.Y, &sh.exponent_view[0], item.nprimitives)
+            fill_factors(&self.zfactors[item.row, 0], &self.z[0], nz, item.Z, &sh.exponent_view[0], item.nprimitives)
+            # Contraction coefficients multiply the x factors.
+            for iexp in range(item.nprimitives):
+                for ix in range(nx):
+                    self.xfactors[item.row + iexp, ix] *= sh.radial_view[iexp]
+
+    def block(self, start, stop):
+        """Values at the grid points start <= index < stop, indexed [x, y, z]."""
+        cdef Py_ssize_t x0, y0, z0, x1, y1, z1
+        x0, y0, z0 = start
+        x1, y1, z1 = stop
+        if not (0 <= x0 <= x1 <= self.x.shape[0] and 0 <= y0 <= y1 <= self.y.shape[0]
+                and 0 <= z0 <= z1 <= self.z.shape[0]):
+            raise ValueError("Block lies outside the grid")
+        out = np.zeros((x1-x0, y1-y0, z1-z0), dtype=DTYPE)
+        if not out.size or not self.shells.size():
+            return out
+        cdef DTYPE_t[:, :, ::1] values = out
+        cdef DTYPE_t[::1] work = np.empty(2*(z1-z0), dtype=DTYPE)
+        with nogil:
+            self.add_shells(x0, x1-x0, y0, y1-y0, z0, z1-z0, &values[0, 0, 0], &work[0], &work[z1-z0])
+        return out
+
+    @cython.boundscheck(CYDEBUG)
+    @cython.wraparound(CYDEBUG)
+    @cython.initializedcheck(CYDEBUG)
+    @cython.nonecheck(CYDEBUG)
+    cdef void add_shells(self, Py_ssize_t x0, Py_ssize_t nx, Py_ssize_t y0, Py_ssize_t ny,
+            Py_ssize_t z0, Py_ssize_t nz, DTYPE_t* target, DTYPE_t* radial, DTYPE_t* dz) noexcept nogil:
+        cdef const DTYPE_t* xx = &self.x[x0]
+        cdef const DTYPE_t* yy = &self.y[y0]
+        cdef const DTYPE_t* zz = &self.z[z0]
+        cdef Interval xbounds = axis_bounds(xx, nx)
+        cdef Interval ybounds = axis_bounds(yy, ny)
+        cdef Interval zbounds = axis_bounds(zz, nz)
+        cdef Py_ssize_t ish, ix, iy, iz, iexp, first, last
+        cdef float dx, dy, min_x, min_yy, min_zz, left, weight
+        cdef float angular[5]
+        cdef const DTYPE_t* zfactor
+        cdef LatticeShell sh
+        for ish in range(<Py_ssize_t>self.shells.size()):
+            sh = self.shells[ish]
+            min_x = distance_to_interval(sh.X, xbounds)
+            min_yy = distance_to_interval(sh.Y, ybounds)
+            min_yy = min_yy*min_yy
+            min_zz = distance_to_interval(sh.Z, zbounds)
+            min_zz = min_zz*min_zz
+            if min_x*min_x + min_yy + min_zz >= sh.cutoff:
+                continue
+            for iz in range(nz):
+                dz[iz] = zz[iz] - sh.Z
+            for ix in range(nx):
+                dx = xx[ix] - sh.X
+                if dx*dx + min_yy + min_zz >= sh.cutoff:
+                    continue
+                for iy in range(ny):
+                    dy = yy[iy] - sh.Y
+                    left = sh.cutoff - dx*dx - dy*dy
+                    if left <= min_zz:
+                        continue
+                    # Only the ends of a sorted axis lie outside the cutoff. An unsorted
+                    # axis may keep a few negligible points in between.
+                    first, last = 0, nz
+                    while first < last and dz[first]*dz[first] >= left:
+                        first += 1
+                    while last > first and dz[last-1]*dz[last-1] >= left:
+                        last -= 1
+                    if first == last:
+                        continue
+                    zfactor = &self.zfactors[sh.row, z0]
+                    weight = self.xfactors[sh.row, x0+ix] * self.yfactors[sh.row, y0+iy]
+                    for iz in range(first, last):
+                        radial[iz] = weight * zfactor[iz]
+                    for iexp in range(1, sh.nprimitives):
+                        zfactor = &self.zfactors[sh.row+iexp, z0]
+                        weight = self.xfactors[sh.row+iexp, x0+ix] * self.yfactors[sh.row+iexp, y0+iy]
+                        for iz in range(first, last):
+                            radial[iz] += weight * zfactor[iz]
+                    z_polynomial(sh.l, &self.coeff[sh.start], dx, dy, angular)
+                    add_row(sh.l, angular, radial, dz, first, last, target + (ix*ny + iy)*nz)
+
 
 cdef class DensityCalculater:
     """Computes value of densities at real space points"""
