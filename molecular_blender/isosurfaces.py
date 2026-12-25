@@ -106,17 +106,20 @@ def field_isosurface(field: ScalarField, levels, resolution: float, name="iso", 
     threshold = min((abs(x) for x in levels if x), default=0.01) * 0.001
     lo, hi = field.bounds(threshold)
     return isosurface(lo, hi, resolution, levels, field.grid, np.eye(3, dtype=DTYPE),
-                      name, method=method, rough_resolution=0.6, units_per_angstrom=1.,
+                      name, method=method, rough_resolution=0.6, search_resolution=0.2, units_per_angstrom=1.,
                       block_sampler=field.block_sampler)
 
 
 def isosurface(p0, p1, resolution, isovalues, box_func, axes, name, wm=None, method="adaptive",
-        rough_resolution=0.3, max_subdivide=16, *, units_per_angstrom=ang2bohr, block_sampler=None):
+        rough_resolution=0.3, max_subdivide=16, *, search_resolution=None, units_per_angstrom=ang2bohr,
+        block_sampler=None):
     """Sample Bohr-coordinate bounds with an angstrom target grid spacing.
 
     axes maps sampled coordinates to the output geometry. The low-level simple
     and adaptive routines continue to use grid counts and Bohr spacing directly.
-    The tiled method prefers block_sampler to box_func (see ScalarField.block_sampler).
+    The tiled and adaptive methods prefer block_sampler to box_func (see ScalarField.block_sampler).
+    The adaptive method looks for crossings at search_resolution, which decides how small
+    a separate lobe it can find, and refines them in blocks of up to rough_resolution.
     """
     if method not in ('simple', 'adaptive', 'tiled'):
         raise ValueError("Isosurface method must be 'simple', 'adaptive' or 'tiled'")
@@ -124,10 +127,15 @@ def isosurface(p0, p1, resolution, isovalues, box_func, axes, name, wm=None, met
         raise ValueError('Isosurface resolution must be finite and positive')
     if not math.isfinite(rough_resolution) or rough_resolution <= 0:
         raise ValueError('Rough resolution must be finite and positive')
+    if search_resolution is None:
+        search_resolution = rough_resolution
+    if not math.isfinite(search_resolution) or search_resolution <= 0:
+        raise ValueError('Search resolution must be finite and positive')
 
     if method == "adaptive":
         return isosurface_adaptive(p0, p1, rough_resolution*units_per_angstrom, resolution*units_per_angstrom,
-                                  max_subdivide, isovalues, box_func, axes, name, wm)
+                                  max_subdivide, isovalues, box_func, axes, name, wm, block_sampler,
+                                  search_resolution*units_per_angstrom)
     npoints = [max(1, math.ceil((b-a)/(resolution*units_per_angstrom))) for a, b in zip(p0, p1)]
     if method == 'tiled':
         return isosurface_tiled(p0, p1, npoints, isovalues, box_func, axes, name, block_sampler)
@@ -152,13 +160,10 @@ def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name, block_samp
     # Share one layer of samples between adjacent tiles; every cell belongs to
     # exactly one tile. Shell screening and marching cubes keep their native kernels.
     width = 32
-    block = block_sampler(*grid) if block_sampler else None
+    block, threadsafe = _sampler(grid, box_func, block_sampler)
 
     def mesh_tile(start):
-        if block:
-            values = block(start, [min(i + width, n) + 1 for i, n in zip(start, counts)])
-        else:
-            values = box_func(*(axis[i:i+width+1] for axis, i in zip(grid, start)))
+        values = block(start, [min(i + width, n) + 1 for i, n in zip(start, counts)])
         low, high = values.min(), values.max()
         if not any(low <= level <= high for level in isovalues) or low == high:
             return ()
@@ -166,7 +171,7 @@ def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name, block_samp
                 for triangles in contour_triangles(values, isovalues)]
 
     starts = list(product(*(range(0, n, width) for n in counts)))
-    threads = min(_thread_count(), len(starts)) if block else 1
+    threads = min(_thread_count(), len(starts)) if threadsafe else 1
     if threads > 1:
         # map() keeps the tile order, so the mesh does not depend on the thread count.
         with ThreadPoolExecutor(threads) as pool:
@@ -175,6 +180,14 @@ def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name, block_samp
         tiles = list(map(mesh_tile, starts))
     return [{"isovalue": iso, "name": name, "triangles": _joined([tile[i] for tile in tiles if tile])}
             for i, iso in enumerate(isovalues)]
+
+
+def _sampler(grid, box_func, block_sampler):
+    """Return block(start, stop) for one grid, and whether threads may share it."""
+    block = block_sampler(*grid) if block_sampler else None
+    if block:
+        return block, True
+    return (lambda start, stop: box_func(*(axis[i:j] for axis, i, j in zip(grid, start, stop)))), False
 
 
 def _share_edge_crossings(points, counts):
@@ -206,35 +219,59 @@ def _crossing_cells(values, levels):
     return np.argwhere(active)
 
 
-def refinement_divisions(ratio, limit):
-    """Divide each axis for the next pass so that the remaining passes refine it evenly.
+def _search_cells(p0, p1, counts, divisions, levels, box_func, block_sampler):
+    """Find the cells that a level crosses, dividing each axis of a cell for the search."""
+    grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, counts * divisions)]
+    block, _ = _sampler(grid, box_func, block_sampler)
+    # Tiles of whole cells bound the memory for large molecules.
+    width = max(1, 32 // divisions)
+    found = []
+    for start in product(*(range(0, n, width) for n in counts)):
+        start = np.array(start)
+        stop = np.minimum(start + width, counts)
+        crossed = _crossing_cells(block(start * divisions, stop * divisions + 1), levels)
+        if len(crossed):
+            found.append(start + np.unique(crossed // divisions, axis=0))
+    return np.concatenate(found) if found else []
 
-    Taking the limit first can leave a short last pass that overshoots the target
-    spacing and samples many tiny blocks: 12 would become 8 × 2.
+
+def refinement_divisions(ratio, limit):
+    """Divide each axis for the next pass, using the fewest passes that reach the ratio.
+
+    The first pass takes the small factor. Dividing 20 into 2 × 10 samples a few
+    thousand blocks, but 10 × 2 ends with a tiny block for every fine crossing.
     """
     passes = 1
     while limit**passes < max(ratio):
         passes += 1
-    return np.array([next(d for d in range(1, limit + 1) if d**passes >= r) for r in ratio])
+    return -(-np.asarray(ratio) // limit**(passes - 1))
 
 
-def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide, isovalues, box_func, axes, name, wm=None):
+def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide, isovalues, box_func, axes, name,
+        wm=None, block_sampler=None, resolution_search=None):
     """Refine coarse crossings, following each surface across sampled block faces."""
     if max_subdivide < 2:
         raise ValueError('Adaptive refinement requires at least two subdivisions')
     p0 = np.asarray(p0, dtype=float)
     extent = np.asarray(p1, dtype=float) - p0
-    counts = np.maximum(1, np.ceil(extent / resolution_start).astype(int))
     target = np.maximum(1, np.ceil(extent / resolution_end).astype(int))
-    grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, counts)]
-    cells = _crossing_cells(box_func(*grid), isovalues)
+    # A search below the target spacing would find lobes that the final mesh cannot show.
+    search = min(resolution_start, max(resolution_search or resolution_start, resolution_end))
+    # Large blocks are the fastest, but an intermediate pass between the search and the
+    # target would sample them more coarsely than the search, and lose lobes that it found.
+    for group in range(int(resolution_start / search + 1e-6), 0, -1):
+        counts = np.maximum(1, np.ceil(extent / (group * search) - 1e-6).astype(int))
+        if np.all(target <= counts * max_subdivide):
+            break
+    cells = _search_cells(p0, p1, counts, group, isovalues, box_func, block_sampler)
     surfaces = [{"isovalue": iso, "name": name, "triangles": _joined([])} for iso in isovalues]
     while len(cells):
         divisions = refinement_divisions((target + counts - 1) // counts, max_subdivide)
         fine_counts = counts * divisions
         final = np.all(fine_counts >= target)
-        # Every block uses slices of the same lattice, including its shared faces.
+        # Every block uses the same lattice, including its shared faces.
         grid = [np.linspace(a, b, n + 1, dtype=DTYPE) for a, b, n in zip(p0, p1, fine_counts)]
+        block, _ = _sampler(grid, box_func, block_sampler)
         step = extent / fine_counts
         pending = [tuple(cell) for cell in cells]
         visited = set(pending)
@@ -243,8 +280,7 @@ def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide,
         while pending:
             cell = pending.pop()
             start = divisions * cell
-            samples = [axis[i:i+d+1] for axis, i, d in zip(grid, start, divisions)]
-            values = box_func(*samples)
+            values = block(start, start + divisions + 1)
             # A lobe may cross a face twice between its coarse corners. Follow
             # fine crossings into every such neighbor, even beyond the outline.
             for axis in range(3):

@@ -40,7 +40,8 @@ ctypedef np.float32_t DTYPE_t
 
 DEF CYDEBUG = False
 # The AO values and their density-matrix product coexist during contraction.
-_DENSITY_WORKSPACE_BYTES = 64 * 1024**2
+# Larger pieces are slower, because they do not fit in the processor cache.
+_DENSITY_WORKSPACE_BYTES = 4 * 1024**2
 
 from .constants import ang2bohr
 from .compute_ao_py import density_shell_weights, shell_screening_parameters
@@ -595,145 +596,60 @@ cdef void fill_factors(DTYPE_t* table, const DTYPE_t* axis, Py_ssize_t n, float 
             table[iexp*n + i] = exp(-exponents[iexp]*d*d)
 
 
+# The axes multiplied in each Cartesian component and its normalization, from s
+# through g in molden_shorder. Shell l starts at component l(l+1)(l+2)/6.
+cdef int component_axes[35][4]
+cdef float component_norms[35]
+
+def _fill_components():
+    odd = [1, 1, 3, 15, 105]  # (2n-1)!!
+    for i, name in enumerate(name for shell in molden_shorder for name in shell):
+        for j, axis in enumerate(name):
+            component_axes[i][j] = "xyz".index(axis)
+        component_norms[i] = math.sqrt(odd[len(name)] / math.prod(odd[name.count(axis)] for axis in "xyz"))
+
+_fill_components()
+
+
 @cython.boundscheck(CYDEBUG)
 @cython.wraparound(CYDEBUG)
 @cython.initializedcheck(CYDEBUG)
 @cython.nonecheck(CYDEBUG)
-cdef void compute_chi_box_shell(Shell shell,
-        Py_ssize_t nx, const DTYPE_t* xx,
-        Py_ssize_t ny, const DTYPE_t* yy,
-        Py_ssize_t nz, const DTYPE_t* zz,
-        DTYPE_t* target,
-        Py_ssize_t sx, Py_ssize_t sy, Py_ssize_t sz,
-        float logmxcoeff, const Interval* bounds, DTYPE_t* scratch) noexcept nogil:
-    """Computes the value of the shell on a grid
+cdef void fill_components(int l, const DTYPE_t* radial, const DTYPE_t* offsets, Py_ssize_t npoints,
+        DTYPE_t* target) noexcept nogil:
+    """Write one row of npoints for every component of a shell.
 
-    target is a 3D array of shape (nx, ny, nz, shellsize)
-    sx, sy, sz are strides, such that target[ix,iy,iz,ishell] is at
-    target[ix*sx + iy*sy + iz*sz + ishell]
+    offsets holds the x, y and z distances from the center in three such rows.
     """
-    cdef float X = shell.X
-    cdef float Y = shell.Y
-    cdef float Z = shell.Z
-
-    cdef float logthresh = shell.logthr + shell.screen_log_weight * logmxcoeff
-
-    cdef Py_ssize_t ix
-    cdef Py_ssize_t iy
-    cdef Py_ssize_t iz
-    cdef Py_ssize_t iexp
-    cdef Py_ssize_t target_ixyz
-
-    cdef Py_ssize_t nexp = shell.exponent_view.shape[0]
-
-    cdef int l = shell.l
-
-    cdef float min_x = distance_to_interval(X, bounds[0])
-    cdef float min_y = distance_to_interval(Y, bounds[1])
-    cdef float min_z = distance_to_interval(Z, bounds[2])
-    cdef float min_rr = min_x*min_x + min_y*min_y + min_z*min_z
-    if min_rr >= logthresh:
-        return
-
-    cdef float sqrt3 = sqrt(3.0)
-    cdef float sqrt5 = sqrt(5.0)
-    cdef float sqrt15 = sqrt(15.0)
-    cdef float sqrt_35_5 = sqrt(35.0/5.0)
-    cdef float sqrt_35_3 = sqrt(35.0/3.0)
-    cdef float sqrt_35_1 = sqrt(35.0/1.0)
-
-    cdef float dx, dy, dz, radial
-
-    cdef const DTYPE_t* denormed_coeffs = &shell.radial_view[0]
-    cdef const DTYPE_t* exponents = &shell.exponent_view[0]
-
-    cdef DTYPE_t* expxx = scratch
-    cdef DTYPE_t* expyy = expxx + nexp
-    cdef DTYPE_t* expzz = expyy + ny*nexp
-
-    cdef float xthresh, ythresh, zthresh
-
-
-    for iy in range(ny):
-        dy = yy[iy] - Y
-        for iexp in range(nexp):
-            expyy[iy*nexp + iexp] = exp(-exponents[iexp]*dy*dy)
-
-    for iz in range(nz):
-        dz = zz[iz] - Z
-        for iexp in range(nexp):
-            expzz[iz*nexp + iexp] = exp(-exponents[iexp]*dz*dz)
-
-    for ix in range(nx):
-        dx = xx[ix] - X
-
-        xthresh = dx * dx + min_y*min_y + min_z*min_z
-        if xthresh > logthresh:
-            continue
-
-        for iexp in range(nexp):
-            expxx[iexp] = exp(-exponents[iexp] * dx*dx) * denormed_coeffs[iexp]
-
-        for iy in range(ny):
-            dy = yy[iy] - Y
-
-            ythresh = dx * dx + dy * dy + min_z*min_z
-            if ythresh > logthresh:
-                continue
-
-            for iz in range(nz):
-                dz = zz[iz] - Z
-
-                zthresh = dx * dx + dy * dy + dz*dz
-                if zthresh >= logthresh:
-                    continue
-
-                radial = 0.0
-                for iexp in range(nexp):
-                    radial += expxx[iexp] * expyy[iy*nexp + iexp] * expzz[iz*nexp + iexp]
-
-                target_ixyz = ix*sx + iy*sy + iz*sz
-
-                if l == 0:
-                    target[target_ixyz] = radial
-                elif l == 1:
-                    target[target_ixyz] = radial * dx
-                    target[target_ixyz+1] = radial * dy
-                    target[target_ixyz+2] = radial * dz
-                elif l == 2:
-                    target[target_ixyz] = radial * dx*dx
-                    target[target_ixyz+1] = radial * dy*dy
-                    target[target_ixyz+2] = radial * dz*dz
-                    target[target_ixyz+3] = radial * dx*dy * sqrt3
-                    target[target_ixyz+4] = radial * dx*dz * sqrt3
-                    target[target_ixyz+5] = radial * dy*dz * sqrt3
-                elif l == 3:
-                    target[target_ixyz] = radial * dx*dx*dx
-                    target[target_ixyz+1] = radial * dy*dy*dy
-                    target[target_ixyz+2] = radial * dz*dz*dz
-                    target[target_ixyz+3] = radial * dx*dy*dy * sqrt5
-                    target[target_ixyz+4] = radial * dx*dx*dy * sqrt5
-                    target[target_ixyz+5] = radial * dx*dx*dz * sqrt5
-                    target[target_ixyz+6] = radial * dx*dz*dz * sqrt5
-                    target[target_ixyz+7] = radial * dy*dz*dz * sqrt5
-                    target[target_ixyz+8] = radial * dy*dy*dz * sqrt5
-                    target[target_ixyz+9] = radial * dx*dy*dz * sqrt15
-                elif l == 4:
-                    target[target_ixyz] = radial * dx*dx*dx*dx
-                    target[target_ixyz+1] = radial * dy*dy*dy*dy
-                    target[target_ixyz+2] = radial * dz*dz*dz*dz
-                    target[target_ixyz+3] = radial * dx*dx*dx*dy * sqrt_35_5
-                    target[target_ixyz+4] = radial * dx*dx*dx*dz * sqrt_35_5
-                    target[target_ixyz+5] = radial * dy*dy*dy*dx * sqrt_35_5
-                    target[target_ixyz+6] = radial * dy*dy*dy*dz * sqrt_35_5
-                    target[target_ixyz+7] = radial * dz*dz*dz*dx * sqrt_35_5
-                    target[target_ixyz+8] = radial * dz*dz*dz*dy * sqrt_35_5
-                    target[target_ixyz+9] = radial * dx*dx*dy*dy * sqrt_35_3
-                    target[target_ixyz+10] = radial * dx*dx*dz*dz * sqrt_35_3
-                    target[target_ixyz+11] = radial * dy*dy*dz*dz * sqrt_35_3
-                    target[target_ixyz+12] = radial * dx*dx*dy*dz * sqrt_35_1
-                    target[target_ixyz+13] = radial * dy*dy*dx*dz * sqrt_35_1
-                    target[target_ixyz+14] = radial * dz*dz*dx*dy * sqrt_35_1
+    cdef Py_ssize_t i
+    cdef int component, start = l*(l+1)*(l+2)//6
+    cdef const DTYPE_t* a
+    cdef const DTYPE_t* b
+    cdef const DTYPE_t* c
+    cdef const DTYPE_t* d
+    cdef float norm
+    for component in range(start, start + (l+1)*(l+2)//2):
+        norm = component_norms[component]
+        a = offsets + component_axes[component][0]*npoints
+        b = offsets + component_axes[component][1]*npoints
+        c = offsets + component_axes[component][2]*npoints
+        d = offsets + component_axes[component][3]*npoints
+        if l == 0:
+            for i in range(npoints):
+                target[i] = radial[i]
+        elif l == 1:
+            for i in range(npoints):
+                target[i] = radial[i]*a[i]
+        elif l == 2:
+            for i in range(npoints):
+                target[i] = norm*radial[i]*a[i]*b[i]
+        elif l == 3:
+            for i in range(npoints):
+                target[i] = norm*radial[i]*a[i]*b[i]*c[i]
+        else:
+            for i in range(npoints):
+                target[i] = norm*radial[i]*a[i]*b[i]*c[i]*d[i]
+        target += npoints
 
 
 cdef tuple checked_shells(shells, Py_ssize_t nao):
@@ -752,7 +668,6 @@ cdef class OrbitalCalculater:
     cdef tuple shells
     cdef object coeff
     cdef DTYPE_t[:] logmxcoeff
-    cdef Py_ssize_t nshells
     cdef DTYPE_t[::1] _coeff_c
 
     def __init__(self, shells, coeff):
@@ -761,7 +676,6 @@ cdef class OrbitalCalculater:
             raise ValueError("Expected a finite vector of orbital coefficients")
         self._coeff_c = self.coeff
         self.shells = checked_shells(shells, len(self.coeff))
-        self.nshells = len(self.shells)
 
         # use very small number to replace zeros
         self.logmxcoeff = np.log(np.array([
@@ -833,15 +747,26 @@ ctypedef struct LatticeShell:
     Py_ssize_t row      # first primitive in the factor tables
     Py_ssize_t nprimitives
 
+ctypedef struct GridBlock:
+    Py_ssize_t x0, y0, z0
+    Py_ssize_t nx, ny, nz
+    Interval xbounds, ybounds, zbounds
 
-cdef class OrbitalLattice:
-    """One orbital on a fixed rectilinear grid.
+cdef inline float squared_distance(const LatticeShell* sh, const GridBlock* block) noexcept nogil:
+    cdef float dx = distance_to_interval(sh.X, block.xbounds)
+    cdef float dy = distance_to_interval(sh.Y, block.ybounds)
+    cdef float dz = distance_to_interval(sh.Z, block.zbounds)
+    return dx*dx + dy*dy + dz*dz
+
+
+cdef class ShellLattice:
+    """Basis shells on a fixed rectilinear grid.
 
     Every Gaussian is a product of x, y and z factors. They are tabulated once for
     the whole grid, so a block only forms products. Nothing changes after
     construction, and block() releases the GIL: threads can share a lattice.
     """
-    cdef DTYPE_t[::1] coeff, x, y, z
+    cdef DTYPE_t[::1] x, y, z
     cdef DTYPE_t[:, ::1] xfactors, yfactors, zfactors
     cdef vector[LatticeShell] shells
 
@@ -849,31 +774,29 @@ cdef class OrbitalLattice:
     @cython.wraparound(CYDEBUG)
     @cython.initializedcheck(CYDEBUG)
     @cython.nonecheck(CYDEBUG)
-    def __cinit__(self, OrbitalCalculater orbital not None, xvals, yvals, zvals):
+    cdef prepare(self, tuple shells, DTYPE_t[:] logmxcoeff, xvals, yvals, zvals):
+        """Tabulate the shells that reach the grid. Subclasses call this once."""
         # Keep private copies, since the tables only match these axes.
         self.x = np.array(xvals, dtype=DTYPE)
         self.y = np.array(yvals, dtype=DTYPE)
         self.z = np.array(zvals, dtype=DTYPE)
-        self.coeff = orbital._coeff_c
-        cdef Py_ssize_t nx = self.x.shape[0], ny = self.y.shape[0], nz = self.z.shape[0]
-        if not (nx and ny and nz):
+        cdef GridBlock grid
+        grid.x0 = grid.y0 = grid.z0 = 0
+        grid.nx, grid.ny, grid.nz = self.x.shape[0], self.y.shape[0], self.z.shape[0]
+        if not (grid.nx and grid.ny and grid.nz):
             return
-        cdef Interval xbounds = axis_bounds(&self.x[0], nx)
-        cdef Interval ybounds = axis_bounds(&self.y[0], ny)
-        cdef Interval zbounds = axis_bounds(&self.z[0], nz)
+        grid.xbounds = axis_bounds(&self.x[0], grid.nx)
+        grid.ybounds = axis_bounds(&self.y[0], grid.ny)
+        grid.zbounds = axis_bounds(&self.z[0], grid.nz)
         cdef Py_ssize_t ish, iexp, ix, nprimitives = 0
-        cdef float dx, dy, dz
         cdef LatticeShell item
         cdef Shell sh
         owners = []
-        for ish in range(orbital.nshells):
-            sh = orbital.shells[ish]
+        for ish in range(len(shells)):
+            sh = shells[ish]
             item.X, item.Y, item.Z = sh.X, sh.Y, sh.Z
-            item.cutoff = sh.logthr + sh.screen_log_weight * orbital.logmxcoeff[ish]
-            dx = distance_to_interval(sh.X, xbounds)
-            dy = distance_to_interval(sh.Y, ybounds)
-            dz = distance_to_interval(sh.Z, zbounds)
-            if dx*dx + dy*dy + dz*dz >= item.cutoff:
+            item.cutoff = sh.logthr + sh.screen_log_weight * logmxcoeff[ish]
+            if squared_distance(&item, &grid) >= item.cutoff:
                 continue
             item.l, item.start = sh.l, sh.start
             item.row, item.nprimitives = nprimitives, sh.exponent_view.shape[0]
@@ -882,93 +805,262 @@ cdef class OrbitalLattice:
             owners.append(sh)
         if not owners:
             return
-        self.xfactors = np.empty((nprimitives, nx), dtype=DTYPE)
-        self.yfactors = np.empty((nprimitives, ny), dtype=DTYPE)
-        self.zfactors = np.empty((nprimitives, nz), dtype=DTYPE)
+        self.xfactors = np.empty((nprimitives, grid.nx), dtype=DTYPE)
+        self.yfactors = np.empty((nprimitives, grid.ny), dtype=DTYPE)
+        self.zfactors = np.empty((nprimitives, grid.nz), dtype=DTYPE)
         for ish in range(len(owners)):
             sh, item = owners[ish], self.shells[ish]
-            fill_factors(&self.xfactors[item.row, 0], &self.x[0], nx, item.X, &sh.exponent_view[0], item.nprimitives)
-            fill_factors(&self.yfactors[item.row, 0], &self.y[0], ny, item.Y, &sh.exponent_view[0], item.nprimitives)
-            fill_factors(&self.zfactors[item.row, 0], &self.z[0], nz, item.Z, &sh.exponent_view[0], item.nprimitives)
+            fill_factors(&self.xfactors[item.row, 0], &self.x[0], grid.nx, item.X, &sh.exponent_view[0], item.nprimitives)
+            fill_factors(&self.yfactors[item.row, 0], &self.y[0], grid.ny, item.Y, &sh.exponent_view[0], item.nprimitives)
+            fill_factors(&self.zfactors[item.row, 0], &self.z[0], grid.nz, item.Z, &sh.exponent_view[0], item.nprimitives)
             # Contraction coefficients multiply the x factors.
             for iexp in range(item.nprimitives):
-                for ix in range(nx):
+                for ix in range(grid.nx):
                     self.xfactors[item.row + iexp, ix] *= sh.radial_view[iexp]
+
+    @cython.boundscheck(CYDEBUG)
+    @cython.wraparound(CYDEBUG)
+    @cython.initializedcheck(CYDEBUG)
+    @cython.nonecheck(CYDEBUG)
+    cdef GridBlock window(self, start, stop) except *:
+        """Check the index ranges of a block and find its bounds."""
+        cdef GridBlock block
+        cdef Py_ssize_t x1, y1, z1
+        block.x0, block.y0, block.z0 = start
+        x1, y1, z1 = stop
+        if not (0 <= block.x0 <= x1 <= self.x.shape[0] and 0 <= block.y0 <= y1 <= self.y.shape[0]
+                and 0 <= block.z0 <= z1 <= self.z.shape[0]):
+            raise ValueError("Block lies outside the grid")
+        block.nx, block.ny, block.nz = x1 - block.x0, y1 - block.y0, z1 - block.z0
+        if block.nx and block.ny and block.nz:
+            block.xbounds = axis_bounds(&self.x[block.x0], block.nx)
+            block.ybounds = axis_bounds(&self.y[block.y0], block.ny)
+            block.zbounds = axis_bounds(&self.z[block.z0], block.nz)
+        return block
+
+
+cdef class OrbitalLattice(ShellLattice):
+    """One orbital on a fixed rectilinear grid."""
+    cdef DTYPE_t[::1] coeff
+
+    def __cinit__(self, OrbitalCalculater orbital not None, xvals, yvals, zvals):
+        self.coeff = orbital._coeff_c
+        self.prepare(orbital.shells, orbital.logmxcoeff, xvals, yvals, zvals)
 
     def block(self, start, stop):
         """Values at the grid points start <= index < stop, indexed [x, y, z]."""
-        cdef Py_ssize_t x0, y0, z0, x1, y1, z1
-        x0, y0, z0 = start
-        x1, y1, z1 = stop
-        if not (0 <= x0 <= x1 <= self.x.shape[0] and 0 <= y0 <= y1 <= self.y.shape[0]
-                and 0 <= z0 <= z1 <= self.z.shape[0]):
-            raise ValueError("Block lies outside the grid")
-        out = np.zeros((x1-x0, y1-y0, z1-z0), dtype=DTYPE)
+        cdef GridBlock block = self.window(start, stop)
+        out = np.zeros((block.nx, block.ny, block.nz), dtype=DTYPE)
         if not out.size or not self.shells.size():
             return out
         cdef DTYPE_t[:, :, ::1] values = out
-        cdef DTYPE_t[::1] work = np.empty(2*(z1-z0), dtype=DTYPE)
+        cdef DTYPE_t[::1] work = np.empty(2*block.nz, dtype=DTYPE)
         with nogil:
-            self.add_shells(x0, x1-x0, y0, y1-y0, z0, z1-z0, &values[0, 0, 0], &work[0], &work[z1-z0])
+            self.add_shells(&block, &values[0, 0, 0], &work[0], &work[block.nz])
         return out
 
     @cython.boundscheck(CYDEBUG)
     @cython.wraparound(CYDEBUG)
     @cython.initializedcheck(CYDEBUG)
     @cython.nonecheck(CYDEBUG)
-    cdef void add_shells(self, Py_ssize_t x0, Py_ssize_t nx, Py_ssize_t y0, Py_ssize_t ny,
-            Py_ssize_t z0, Py_ssize_t nz, DTYPE_t* target, DTYPE_t* radial, DTYPE_t* dz) noexcept nogil:
-        cdef const DTYPE_t* xx = &self.x[x0]
-        cdef const DTYPE_t* yy = &self.y[y0]
-        cdef const DTYPE_t* zz = &self.z[z0]
-        cdef Interval xbounds = axis_bounds(xx, nx)
-        cdef Interval ybounds = axis_bounds(yy, ny)
-        cdef Interval zbounds = axis_bounds(zz, nz)
+    cdef void add_shells(self, const GridBlock* block, DTYPE_t* target, DTYPE_t* radial, DTYPE_t* dz) noexcept nogil:
         cdef Py_ssize_t ish, ix, iy, iz, iexp, first, last
-        cdef float dx, dy, min_x, min_yy, min_zz, left, weight
+        cdef float dx, dy, left, weight
         cdef float angular[5]
         cdef const DTYPE_t* zfactor
-        cdef LatticeShell sh
+        cdef const LatticeShell* sh
         for ish in range(<Py_ssize_t>self.shells.size()):
-            sh = self.shells[ish]
-            min_x = distance_to_interval(sh.X, xbounds)
-            min_yy = distance_to_interval(sh.Y, ybounds)
-            min_yy = min_yy*min_yy
-            min_zz = distance_to_interval(sh.Z, zbounds)
-            min_zz = min_zz*min_zz
-            if min_x*min_x + min_yy + min_zz >= sh.cutoff:
+            sh = &self.shells[ish]
+            if squared_distance(sh, block) >= sh.cutoff:
                 continue
-            for iz in range(nz):
-                dz[iz] = zz[iz] - sh.Z
-            for ix in range(nx):
-                dx = xx[ix] - sh.X
-                if dx*dx + min_yy + min_zz >= sh.cutoff:
-                    continue
-                for iy in range(ny):
-                    dy = yy[iy] - sh.Y
+            for iz in range(block.nz):
+                dz[iz] = self.z[block.z0+iz] - sh.Z
+            for ix in range(block.nx):
+                dx = self.x[block.x0+ix] - sh.X
+                for iy in range(block.ny):
+                    dy = self.y[block.y0+iy] - sh.Y
                     left = sh.cutoff - dx*dx - dy*dy
-                    if left <= min_zz:
+                    if left <= 0:
                         continue
                     # Only the ends of a sorted axis lie outside the cutoff. An unsorted
                     # axis may keep a few negligible points in between.
-                    first, last = 0, nz
+                    first, last = 0, block.nz
                     while first < last and dz[first]*dz[first] >= left:
                         first += 1
                     while last > first and dz[last-1]*dz[last-1] >= left:
                         last -= 1
                     if first == last:
                         continue
-                    zfactor = &self.zfactors[sh.row, z0]
-                    weight = self.xfactors[sh.row, x0+ix] * self.yfactors[sh.row, y0+iy]
+                    zfactor = &self.zfactors[sh.row, block.z0]
+                    weight = self.xfactors[sh.row, block.x0+ix] * self.yfactors[sh.row, block.y0+iy]
                     for iz in range(first, last):
                         radial[iz] = weight * zfactor[iz]
                     for iexp in range(1, sh.nprimitives):
-                        zfactor = &self.zfactors[sh.row+iexp, z0]
-                        weight = self.xfactors[sh.row+iexp, x0+ix] * self.yfactors[sh.row+iexp, y0+iy]
+                        zfactor = &self.zfactors[sh.row+iexp, block.z0]
+                        weight = self.xfactors[sh.row+iexp, block.x0+ix] * self.yfactors[sh.row+iexp, block.y0+iy]
                         for iz in range(first, last):
                             radial[iz] += weight * zfactor[iz]
                     z_polynomial(sh.l, &self.coeff[sh.start], dx, dy, angular)
-                    add_row(sh.l, angular, radial, dz, first, last, target + (ix*ny + iy)*nz)
+                    add_row(sh.l, angular, radial, dz, first, last, target + (ix*block.ny + iy)*block.nz)
+
+
+cdef class DensityLattice(ShellLattice):
+    """One density matrix on a fixed rectilinear grid."""
+    cdef DTYPE_t[:, ::1] density
+
+    def __cinit__(self, DensityCalculater density not None, xvals, yvals, zvals):
+        self.density = density.density
+        self.prepare(density.shells, density.logmxorb, xvals, yvals, zvals)
+
+    def block(self, start, stop):
+        """Values at the grid points start <= index < stop, indexed [x, y, z]."""
+        cdef GridBlock block = self.window(start, stop)
+        out = np.zeros((block.nx, block.ny, block.nz), dtype=DTYPE)
+        cdef Py_ssize_t npoints = out.size
+        cdef Py_ssize_t ish, nao = 0
+        cdef vector[Py_ssize_t] active
+        if not npoints:
+            return out
+        for ish in range(<Py_ssize_t>self.shells.size()):
+            if squared_distance(&self.shells[ish], &block) < self.shells[ish].cutoff:
+                active.push_back(ish)
+                nao += (self.shells[ish].l+1)*(self.shells[ish].l+2)//2
+        if not nao:
+            return out
+
+        # Large response/density grids would otherwise materialize two full
+        # (active AOs × grid points) matrices. Keep complete z rows when possible.
+        cdef Py_ssize_t capacity = max(1, _DENSITY_WORKSPACE_BYTES // (2 * sizeof(DTYPE_t) * nao))
+        cdef Py_ssize_t bx, by, bz, ix, iy, iz
+        if npoints > capacity:
+            bz = min(block.nz, capacity)
+            by = min(block.ny, capacity // bz)
+            bx = min(block.nx, capacity // (by * bz))
+            for ix in range(0, block.nx, bx):
+                for iy in range(0, block.ny, by):
+                    for iz in range(0, block.nz, bz):
+                        out[ix:ix+bx, iy:iy+by, iz:iz+bz] = self.block(
+                            (block.x0+ix, block.y0+iy, block.z0+iz),
+                            (block.x0+min(ix+bx, block.nx), block.y0+min(iy+by, block.ny), block.z0+min(iz+bz, block.nz)))
+            return out
+
+        # Sum chi_i(r) D_ij chi_j(r) over the shells that reach this block.
+        chi = np.empty((nao, npoints), dtype=DTYPE)
+        matrix = np.empty((nao, nao), dtype=DTYPE)
+        cdef DTYPE_t[:, ::1] chi_view = chi, matrix_view = matrix
+        cdef DTYPE_t[::1] work = np.empty(5*npoints + 3*block.ny*block.nz, dtype=DTYPE)
+        with nogil:
+            self.fill_aos(&block, active, npoints, &chi_view[0, 0], &work[0])
+            self.gather_density(active, nao, &matrix_view[0, 0])
+        product = np.dot(matrix, chi)
+        cdef const DTYPE_t[:, ::1] product_view = product
+        cdef DTYPE_t[:, :, ::1] values = out
+        with nogil:
+            add_products(&chi_view[0, 0], &product_view[0, 0], nao, npoints, &values[0, 0, 0])
+        return out
+
+    @cython.boundscheck(CYDEBUG)
+    @cython.wraparound(CYDEBUG)
+    @cython.initializedcheck(CYDEBUG)
+    @cython.nonecheck(CYDEBUG)
+    cdef void fill_aos(self, const GridBlock* block, const vector[Py_ssize_t]& active, Py_ssize_t npoints,
+            DTYPE_t* target, DTYPE_t* work) noexcept nogil:
+        """Fill the (AO, point) rows of the active shells. AOs vanish beyond their cutoff.
+
+        Blocks are only a few points wide. Working on arrays that span the block keeps
+        the loops long enough to vectorize well.
+        """
+        cdef Py_ssize_t plane = block.ny*block.nz
+        cdef DTYPE_t* offsets = work
+        cdef DTYPE_t* squared = work + 3*npoints
+        cdef DTYPE_t* radial = work + 4*npoints
+        cdef DTYPE_t* yz = work + 5*npoints     # one factor or squared distance per y and z
+        cdef DTYPE_t* yy = work + 5*npoints + plane
+        cdef DTYPE_t* zz = work + 5*npoints + 2*plane
+        cdef Py_ssize_t i, j, ix, iy, iz, iexp
+        cdef float dx, dy, dz, weight, farthest
+        cdef const DTYPE_t* zfactor
+        cdef const LatticeShell* sh
+        cdef const LatticeShell* previous = NULL
+        for i in range(<Py_ssize_t>active.size()):
+            sh = &self.shells[active[i]]
+            # The shells of one atom are usually consecutive.
+            if previous == NULL or sh.X != previous.X or sh.Y != previous.Y or sh.Z != previous.Z:
+                for iy in range(block.ny):
+                    dy = self.y[block.y0+iy] - sh.Y
+                    for iz in range(block.nz):
+                        dz = self.z[block.z0+iz] - sh.Z
+                        yy[iy*block.nz + iz] = dy
+                        zz[iy*block.nz + iz] = dz
+                        yz[iy*block.nz + iz] = dy*dy + dz*dz
+                for ix in range(block.nx):
+                    dx = self.x[block.x0+ix] - sh.X
+                    for j in range(plane):
+                        offsets[ix*plane + j] = dx
+                    for j in range(plane):
+                        offsets[npoints + ix*plane + j] = yy[j]
+                    for j in range(plane):
+                        offsets[2*npoints + ix*plane + j] = zz[j]
+                    for j in range(plane):
+                        squared[ix*plane + j] = dx*dx + yz[j]
+                farthest = 0
+                for j in range(npoints):
+                    farthest = max(farthest, squared[j])
+            previous = sh
+
+            for iexp in range(sh.nprimitives):
+                zfactor = &self.zfactors[sh.row+iexp, block.z0]
+                for iy in range(block.ny):
+                    weight = self.yfactors[sh.row+iexp, block.y0+iy]
+                    for iz in range(block.nz):
+                        yz[iy*block.nz + iz] = weight * zfactor[iz]
+                for ix in range(block.nx):
+                    weight = self.xfactors[sh.row+iexp, block.x0+ix]
+                    if iexp == 0:
+                        for j in range(plane):
+                            radial[ix*plane + j] = weight * yz[j]
+                    else:
+                        for j in range(plane):
+                            radial[ix*plane + j] += weight * yz[j]
+            if farthest >= sh.cutoff:
+                # Every block has to drop the same points, or its faces would not match.
+                for j in range(npoints):
+                    radial[j] = radial[j] if squared[j] < sh.cutoff else 0.
+            fill_components(sh.l, radial, offsets, npoints, target)
+            target += npoints * ((sh.l+1)*(sh.l+2)//2)
+
+    @cython.boundscheck(CYDEBUG)
+    @cython.wraparound(CYDEBUG)
+    @cython.initializedcheck(CYDEBUG)
+    @cython.nonecheck(CYDEBUG)
+    cdef void gather_density(self, const vector[Py_ssize_t]& active, Py_ssize_t nao, DTYPE_t* target) noexcept nogil:
+        """Copy the rows and columns of the active shells."""
+        cdef Py_ssize_t i, j, p, q, isize, jsize
+        cdef const LatticeShell* ish
+        cdef const LatticeShell* jsh
+        for i in range(<Py_ssize_t>active.size()):
+            ish = &self.shells[active[i]]
+            isize = (ish.l+1)*(ish.l+2)//2
+            for p in range(isize):
+                for j in range(<Py_ssize_t>active.size()):
+                    jsh = &self.shells[active[j]]
+                    jsize = (jsh.l+1)*(jsh.l+2)//2
+                    for q in range(jsize):
+                        target[q] = self.density[ish.start+p, jsh.start+q]
+                    target += jsize
+
+
+@cython.boundscheck(CYDEBUG)
+@cython.wraparound(CYDEBUG)
+@cython.initializedcheck(CYDEBUG)
+@cython.nonecheck(CYDEBUG)
+cdef void add_products(const DTYPE_t* left, const DTYPE_t* right, Py_ssize_t rows, Py_ssize_t columns,
+        DTYPE_t* target) noexcept nogil:
+    """Sum the products of matching elements over the rows of two matrices."""
+    cdef Py_ssize_t i, j
+    for i in range(rows):
+        for j in range(columns):
+            target[j] += left[i*columns + j] * right[i*columns + j]
 
 
 cdef class DensityCalculater:
@@ -979,8 +1071,6 @@ cdef class DensityCalculater:
         np.ndarray density
         public double nelec
         np.ndarray logmxorb
-        Py_ssize_t max_primitives
-        Py_ssize_t nshells
 
     def __init__(self, list shells, np.ndarray[DTYPE_t, ndim=2] density, double nelec):
         if density is None or density.shape[0] != density.shape[1]:
@@ -988,11 +1078,8 @@ cdef class DensityCalculater:
         if not np.isfinite(density).all():
             raise ValueError("Expected finite AO density coefficients")
         self.shells = checked_shells(shells, density.shape[0])
-        self.max_primitives = max((<Shell>sh).exponent_view.shape[0] for sh in self.shells)
         self.density = density.copy(order="C")
         self.nelec = nelec
-
-        self.nshells = len(self.shells)
         weights = density_shell_weights(self.shells, self.density)
         self.logmxorb = np.log(np.maximum(weights, 1.e-30)).astype(DTYPE)
 
@@ -1080,100 +1167,11 @@ cdef class DensityCalculater:
                   np.ndarray[DTYPE_t, ndim=1] zvals):
         if xvals is None or yvals is None or zvals is None:
             raise ValueError("Expected three grid axes")
-        cdef:
-            np.ndarray[DTYPE_t, ndim=3] out = np.zeros([len(xvals), len(yvals), len(zvals)], dtype=DTYPE)
-            Py_ssize_t nshells = self.nshells
-            Py_ssize_t nx = len(xvals)
-            Py_ssize_t ny = len(yvals)
-            Py_ssize_t nz = len(zvals)
-            Py_ssize_t nxyz = out.size
-            Py_ssize_t ixyz, ish, i, j, istart, isize, offset
-            float otmp
+        return self.lattice(xvals, yvals, zvals).block((0, 0, 0), (len(xvals), len(yvals), len(zvals)))
 
-            DTYPE_t[::1] logmxorb = self.logmxorb
-            DTYPE_t[::1] oview = out.reshape(nxyz)
-
-            float logthresh, min_x, min_y, min_z, min_rr
-            Interval bounds[3]
-            Shell sh
-            np.ndarray[np.intp_t, ndim=1] active_shells_arr, compact_offs
-            Py_ssize_t n_active = 0
-            Py_ssize_t nactive_ao = 0
-
-        if not nxyz:
-            return out
-        xvals = np.ascontiguousarray(xvals)
-        yvals = np.ascontiguousarray(yvals)
-        zvals = np.ascontiguousarray(zvals)
-        bounds[0] = axis_bounds(&xvals[0], nx)
-        bounds[1] = axis_bounds(&yvals[0], ny)
-        bounds[2] = axis_bounds(&zvals[0], nz)
-        active_shells_arr = np.empty(nshells, dtype=np.intp)
-        compact_offs = np.empty(nshells, dtype=np.intp)
-        for ish in range(nshells):
-            sh = self.shells[ish]
-            logthresh = sh.logthr + sh.screen_log_weight * logmxorb[ish]
-            min_x = distance_to_interval(sh.X, bounds[0])
-            min_y = distance_to_interval(sh.Y, bounds[1])
-            min_z = distance_to_interval(sh.Z, bounds[2])
-            min_rr = min_x*min_x + min_y*min_y + min_z*min_z
-            if min_rr < logthresh:
-                active_shells_arr[n_active] = ish
-                compact_offs[n_active] = nactive_ao
-                n_active += 1
-                nactive_ao += sh.size
-
-        if nactive_ao == 0:
-            return out
-
-        # Large response/density grids would otherwise materialize two full
-        # (grid points × active AOs) matrices. Keep complete z rows when possible.
-        cdef Py_ssize_t capacity = max(1, _DENSITY_WORKSPACE_BYTES // (2 * sizeof(DTYPE_t) * nactive_ao))
-        cdef Py_ssize_t bx, by, bz, ix, iy, iz
-        if nxyz > capacity:
-            bz = min(nz, capacity)
-            by = min(ny, capacity // bz)
-            bx = min(nx, capacity // (by * bz))
-            for ix in range(0, nx, bx):
-                for iy in range(0, ny, by):
-                    for iz in range(0, nz, bz):
-                        out[ix:ix+bx, iy:iy+by, iz:iz+bz] = self.box_values(
-                            xvals[ix:ix+bx], yvals[iy:iy+by], zvals[iz:iz+bz])
-            return out
-
-        cdef np.ndarray[DTYPE_t, ndim=4] chivals = np.zeros([nx, ny, nz, nactive_ao], dtype=DTYPE)
-
-        cdef ndarray[DTYPE_t, ndim=2] scratch = np.empty((ny + nz + 1, self.max_primitives), dtype=DTYPE)
-        for i in range(n_active):
-            ish = active_shells_arr[i]
-            offset = compact_offs[i]
-            sh = self.shells[ish]
-            compute_chi_box_shell(sh, nx, &xvals[0], ny, &yvals[0], nz, &zvals[0],
-                    &chivals[0,0,0,offset], nactive_ao*ny*nz, nactive_ao*nz, nactive_ao, logmxorb[ish], bounds, &scratch[0,0])
-
-        active_ao_list = []
-        for i in range(n_active):
-            ish = active_shells_arr[i]
-            sh = self.shells[ish]
-            istart = sh.start
-            isize = sh.size
-            for j in range(istart, istart + isize):
-                active_ao_list.append(j)
-
-        idx = np.array(active_ao_list, dtype=np.intp)
-        cdef np.ndarray[DTYPE_t, ndim=2] rho_compact = np.ascontiguousarray(
-            self.density[np.ix_(idx, idx)])
-
-        cdef DTYPE_t[:,::1] chivals_f = chivals.reshape(nxyz, nactive_ao)
-        phi = np.dot(chivals_f, rho_compact)
-        cdef DTYPE_t[:,::1] phiview = phi
-        for ixyz in range(nxyz):
-            otmp = 0.0
-            for i in range(nactive_ao):
-                otmp += chivals_f[ixyz, i] * phiview[ixyz, i]
-            oview[ixyz] = otmp
-
-        return out
+    def lattice(self, xvals, yvals, zvals):
+        """Prepare this density for evaluation in blocks of one rectilinear grid."""
+        return DensityLattice(self, xvals, yvals, zvals)
 
     def isovalue_containing_proportion(self, list values=[0.90], DTYPE_t resolution=0.2*ang2bohr, tuple box=None):
         cdef:

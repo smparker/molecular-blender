@@ -116,7 +116,7 @@ class WavefunctionField(ScalarField):
         return [np.ascontiguousarray(a * ang2bohr, dtype=np.float32) for a in _axes(x, y, z)]
 
     def block_sampler(self, x, y, z):
-        # Only the compiled orbital evaluator provides a lattice.
+        # Only the compiled evaluators provide a lattice.
         lattice = getattr(self.evaluator, 'lattice', None)
         return lattice(*self._bohr_axes(x, y, z)).block if lattice else None
 

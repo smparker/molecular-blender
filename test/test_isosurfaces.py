@@ -126,13 +126,13 @@ class TestIsosurfaceAdaptive(unittest.TestCase):
                 _, incidence = np.unique(edges, axis=0, return_counts=True)
                 self.assertTrue(np.all(incidence == 2), 'open edge on the signed lobe')
 
-    def test_refinement_splits_evenly_and_stays_near_the_target(self):
-        for ratio, limit, expected in ((1, 16, 1), (12, 16, 12), (16, 16, 16), (17, 16, 5),
-                                       (24, 8, 5), (64, 8, 8), (65, 8, 5), (343, 8, 7)):
+    def test_refinement_takes_small_steps_first_and_stays_near_the_target(self):
+        for ratio, limit, expected in ((1, 16, 1), (12, 16, 12), (16, 16, 16), (17, 16, 2),
+                                       (24, 8, 3), (64, 8, 8), (65, 8, 2), (343, 8, 6)):
             with self.subTest(ratio=ratio, limit=limit):
                 np.testing.assert_array_equal(refinement_divisions(np.array([ratio]*3), limit), [expected]*3)
         # Axes round separately, and all of them reach their targets in the same number of passes.
-        np.testing.assert_array_equal(refinement_divisions(np.array([20, 17, 1]), 16), [5, 5, 1])
+        np.testing.assert_array_equal(refinement_divisions(np.array([20, 17, 1]), 16), [2, 2, 1])
         for ratio in range(1, 601):
             for limit in (2, 4, 8, 16):
                 remaining, total, passes = ratio, 1, 0
@@ -159,6 +159,45 @@ class TestIsosurfaceAdaptive(unittest.TestCase):
         radius = np.linalg.norm(np.asarray(surface['triangles']).reshape(-1, 3), axis=1)
         np.testing.assert_allclose(radius, np.sqrt(np.log(5)), atol=2e-3)
 
+    def test_density_search_finds_lobes_between_coarse_grid_points(self):
+        # Spheres of 0.16 Å radius a quarter of the way into 0.6 Å cells. They touch no
+        # corner of these cells, nor of cells half as large.
+        centers = np.array([[.15, .15, .15], [-2.85, 1.35, 3.45], [2.85, -4.05, -.15], [4.35, 4.35, -4.35]])
+        def grid(x, y, z):
+            sizes.append(len(x)*len(y)*len(z))
+            xx, yy, zz = np.ix_(x, y, z)
+            return sum(np.exp(-40*((xx-a)**2 + (yy-b)**2 + (zz-c)**2)) for a, b, c in centers).astype(DTYPE)
+        sizes, level = [], float(np.exp(-40*.16**2))
+        blobs = SimpleNamespace(bounds=lambda threshold: ([-4.8]*3, [4.8]*3), grid=grid, block_sampler=None)
+        for spacing in (.1, .05, .03, .02, .012):
+            with self.subTest(spacing=spacing):
+                surface, = field_isosurface(blobs, [level], spacing, method='adaptive')
+                points = surface['triangles'].reshape(-1, 3)
+                distances = np.linalg.norm(points[:, None] - centers, axis=2)
+                self.assertEqual(set(distances.argmin(axis=1)), {0, 1, 2, 3})
+                np.testing.assert_allclose(distances.min(axis=1), .16, atol=2*spacing**2 + 1e-4)
+                _, faces = index_field_triangles(surface['triangles'], spacing)
+                edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+                _, incidence = np.unique(edges, axis=0, return_counts=True)
+                self.assertTrue(np.all(incidence == 2), 'open edge')
+        self.assertLessEqual(max(sizes), 33**3)  # The search is tiled as well.
+        # The rough grid alone misses all of them.
+        surface, = isosurface([-4.8]*3, [4.8]*3, .05, [level], grid, np.eye(3), 'blobs', method='adaptive',
+                              rough_resolution=.6, units_per_angstrom=1.)
+        self.assertEqual(len(surface['triangles']), 0)
+
+    def test_search_is_no_finer_than_the_mesh(self):
+        spacings = []
+        def blob(x, y, z):
+            spacings.append(max(np.diff(axis).max() for axis in (x, y, z)))
+            xx, yy, zz = np.ix_(x, y, z)
+            return np.exp(-(xx**2 + yy**2 + zz**2)).astype(DTYPE)
+        isosurface([-2.4]*3, [2.4]*3, .3, [.2], blob, np.eye(3), 'blob', method='adaptive',
+                   rough_resolution=.6, search_resolution=.2, units_per_angstrom=1.)
+        np.testing.assert_allclose(spacings, .3, rtol=1e-5)
+        with self.assertRaisesRegex(ValueError, 'Search resolution'):
+            isosurface([-1]*3, [1]*3, .3, [.2], blob, np.eye(3), 'blob', search_resolution=0.)
+
     def test_two_refinement_passes_end_at_the_requested_spacing(self):
         spacings = []
         def blob(x, y, z):
@@ -167,8 +206,8 @@ class TestIsosurfaceAdaptive(unittest.TestCase):
             return np.exp(-4*(xx**2 + yy**2 + zz**2)).astype(DTYPE)
         isosurface([-1.2]*3, [1.2]*3, .03, [.2], blob, np.eye(3), 'blob', method='adaptive',
                    rough_resolution=.6, units_per_angstrom=1.)
-        # 20 is split into 5 × 4. Using 16 first would need a second pass to 0.019 Å.
-        np.testing.assert_allclose(np.unique(np.round(spacings, 4)), [.03, .12, .6])
+        # 20 is split into 2 × 10. Using 16 first would need a second pass to 0.019 Å.
+        np.testing.assert_allclose(np.unique(np.round(spacings, 4)), [.03, .3, .6])
 
     def test_block_roundoff_leaves_no_gaps_on_edges_along_the_surface(self):
         # A gently bent sheet closed far away: many grid edges run almost parallel to it,
@@ -337,8 +376,9 @@ class TestTiledThreads(unittest.TestCase):
         from molecular_blender.orbitals import MOData
         model = MOData.from_dict(molecule_from_file(os.path.join(EXAMPLES, 'water-sto-3g.molden'), {}))
         self.field = model.scalar_field(model.homo())
+        self.density = model.scalar_field('density')
         if not hasattr(self.field.evaluator, 'lattice'):
-            self.skipTest('requires the compiled orbital evaluator')
+            self.skipTest('requires the compiled evaluators')
 
     def surfaces(self, threads):
         with patch.object(isosurfaces, '_thread_count', return_value=threads):
@@ -354,6 +394,29 @@ class TestTiledThreads(unittest.TestCase):
         with patch.object(self.field, 'block_sampler', return_value=None):
             for a, b in zip(self.surfaces(4), expected):
                 np.testing.assert_allclose(a, b, atol=1e-5)
+
+    def test_refined_density_samples_through_lattices(self):
+        # One lattice serves the search and another one all refined blocks.
+        lattices = []
+        sampler = self.density.block_sampler
+        def count(*axes):
+            lattices.append([len(axis) for axis in axes])
+            return sampler(*axes)
+        with patch.object(self.density, 'block_sampler', side_effect=count):
+            actual, = field_isosurface(self.density, [.02], .03, method='adaptive')
+        self.assertEqual(len(lattices), 2)
+        with patch.object(self.density, 'block_sampler', return_value=None):
+            expected, = field_isosurface(self.density, [.02], .03, method='adaptive')
+        sizes = []
+        for surface in (actual, expected):
+            vertices, faces = index_field_triangles(surface['triangles'], .03)
+            edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+            _, incidence = np.unique(edges, axis=0, return_counts=True)
+            self.assertTrue(np.all(incidence == 2), 'open edge')
+            a, b, c = (vertices[faces[:, i]].astype(float) for i in range(3))
+            sizes.append(np.einsum('ij,ij->', a, np.cross(b, c)) / 6)
+        self.assertGreater(sizes[0], 1)
+        self.assertAlmostEqual(sizes[0], sizes[1], places=5)
 
     def test_error_in_a_thread_reaches_the_caller(self):
         def block(start, stop):
