@@ -173,7 +173,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['3.6.7', '4.3.2']
+        version: ['3.6.7', '4.3.2', '5.2.6']
         os: [ubuntu-22.04, macos-15, windows-2022]
     steps:
       - uses: actions/checkout@v6

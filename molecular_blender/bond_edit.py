@@ -13,6 +13,7 @@ from .scene_state import (read_record, write_record, resolve_owner, owned_object
                           new_id, tag, ID, ROLE, normalize_duplicate_ids)
 from .scene_edit import _private_curve, apply_bond_profile, space_filling_bond, update_junctions
 from .stylers import get_styler
+from .util import animation_curves
 
 
 def _atom_objects(owner):
@@ -318,10 +319,11 @@ class MB_OT_set_bond_tilt(bpy.types.Operator):
                 if curve.get('mb_trajectory_tilt') and curve.animation_data and curve.animation_data.action:
                     action = curve.animation_data.action
                     if action.users > 1:
-                        action = curve.animation_data.action = action.copy()
+                        curve.animation_data.action = action.copy()
+                    tilts = {c.data_path: c for c in animation_curves(curve.animation_data)}
                     delta = self.tilt - bond.get('tilt_offset', 0.0)
                     for point in curve.splines[0].bezier_points:
-                        fcurve = action.fcurves.find(point.path_from_id('tilt'))
+                        fcurve = tilts.get(point.path_from_id('tilt'))
                         if fcurve:
                             for key in fcurve.keyframe_points:
                                 key.co_ui.y += delta

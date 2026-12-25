@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+from molecular_blender.util import animation_curves
+
 try:
     import bpy
 except ImportError:
@@ -530,7 +532,7 @@ class TestSidebarActions(unittest.TestCase):
         model, _, options = BlendMoleculeSetup(bpy.context, str(manifest), orbital='5', keystride=2, frame_start=1, frame_step=2,
                                                isovalues='.05', cumulative=False, resolution=.4, remesh=0)
         atom = owned_objects(model.scene_owner, 'atom')[0]
-        times = {p.co.x for curve in atom.animation_data.action.fcurves for p in curve.keyframe_points}
+        times = {p.co.x for curve in animation_curves(atom.animation_data) for p in curve.keyframe_points}
         self.assertEqual(times, {3, 9})
         definitions, frames = compute_surface_vertex_sets(model, options)
         self.assertEqual(set(frames), times)

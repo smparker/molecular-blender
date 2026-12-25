@@ -168,7 +168,9 @@ class TestSurfacePNG(unittest.TestCase):
             # The normal outer-lobe shader is transparent face-on. Give the
             # fixture opaque faces so alpha measures geometry independently of lighting.
             for item in definitions:
-                item['material'].use_nodes = False
+                tree = item['material'].node_tree
+                output = next(n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL' and n.is_active_output)
+                tree.links.new(tree.nodes.new('ShaderNodeBsdfDiffuse').outputs[0], output.inputs['Surface'])
             owner.location.y += 1.
             scene.camera = bpy.data.objects.new('Render camera', camera)
             scene.collection.objects.link(scene.camera)

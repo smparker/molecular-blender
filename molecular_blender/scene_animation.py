@@ -6,6 +6,7 @@ import bpy
 
 from .bond_orientation import trajectory_tilts
 from .options import get_frame_mapper
+from .util import animation_curves
 
 
 def AnimateMolecule(context, molecule, options):
@@ -55,7 +56,7 @@ def AnimateMolecule(context, molecule, options):
             if options['charges'] == 'scale':
                 animated.extend(((pluscharge, 'scale'), (negcharge, 'scale')))
             for obj, path in animated:
-                for curve in obj.animation_data.action.fcurves:
+                for curve in animation_curves(obj.animation_data):
                     if curve.data_path == path:
                         for point in curve.keyframe_points:
                             point.interpolation = interpolation
@@ -115,6 +116,6 @@ def _animate_strand_tilts(molecule, frame_map, interpolation):
         for curve in curves:
             curve['mb_trajectory_tilt'] = True
             if interpolation:
-                for fcurve in curve.animation_data.action.fcurves:
+                for fcurve in animation_curves(curve.animation_data):
                     for key in fcurve.keyframe_points:
                         key.interpolation = interpolation

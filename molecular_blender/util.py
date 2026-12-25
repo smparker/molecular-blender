@@ -30,6 +30,25 @@ import math
 DEBUG = os.environ.get('MB_DEBUG', '') == '1'
 
 
+def animation_curves(user):
+    """The curves that a datablock's animation data, or an NLA strip, plays.
+
+    Since Blender 4.4 an action can hold curves for several datablocks, each in
+    its own slot, and Blender 5 has no curves on the action itself.
+    """
+    if user is None or user.action is None:
+        return ()
+    slot = getattr(user, 'action_slot', None)
+    if slot is None:
+        return getattr(user.action, 'fcurves', ())
+    for layer in user.action.layers:
+        for strip in layer.strips:
+            channels = strip.channelbag(slot)
+            if channels:
+                return channels.fcurves
+    return ()
+
+
 class Timer(object):
     """Convenience class for measuring timing of chunks of code"""
 
