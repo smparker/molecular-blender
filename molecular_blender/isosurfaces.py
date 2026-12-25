@@ -60,13 +60,18 @@ def contour_triangles(data, isovalues):
 def transform_triangles(triangles, origin, axes):
     """Transforms and translates set of triangles to match input origin/axes"""
     if not len(triangles):
-        return []
+        return _joined([])
     coords = np.array(triangles, dtype=DTYPE)
-    out = np.dot(coords, axes) + origin
+    out = (np.dot(coords, axes) + origin).astype(DTYPE)
     if np.linalg.det(axes) < 0:
         # A left-handed grid reflects the mesh. Preserve the field's normal.
         out = out[:, ::-1, :]
     return out
+
+
+def _winding(axes):
+    """Step through the corners of (n, 3, 3) triangles that keeps their normals on these axes."""
+    return -1 if np.linalg.det(axes) < 0 else 1
 
 
 def _joined(parts):
@@ -160,6 +165,7 @@ def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name, block_samp
     # Share one layer of samples between adjacent tiles; every cell belongs to
     # exactly one tile. Shell screening and marching cubes keep their native kernels.
     width = 32
+    winding = _winding(axes)
     block, threadsafe = _sampler(grid, box_func, block_sampler)
 
     def mesh_tile(start):
@@ -167,7 +173,7 @@ def isosurface_tiled(p0, p1, counts, isovalues, box_func, axes, name, block_samp
         low, high = values.min(), values.max()
         if not any(low <= level <= high for level in isovalues) or low == high:
             return ()
-        return [((p0 + (triangles + start) * step) @ axes).astype(DTYPE)
+        return [((p0 + (triangles[:, ::winding] + start) * step) @ axes).astype(DTYPE)
                 for triangles in contour_triangles(values, isovalues)]
 
     starts = list(product(*(range(0, n, width) for n in counts)))
@@ -306,7 +312,7 @@ def isosurface_adaptive(p0, p1, resolution_start, resolution_end, max_subdivide,
             for surface, parts in zip(surfaces, meshes):
                 if parts:
                     points = p0 + _share_edge_crossings(np.concatenate(parts), fine_counts) * step
-                    surface["triangles"] = (points @ axes).astype(DTYPE)
+                    surface["triangles"] = (points[:, ::_winding(axes)] @ axes).astype(DTYPE)
             break
         counts = fine_counts
         cells = children

@@ -22,7 +22,8 @@ DTYPE = np.float32
 
 class TestTransformTriangles(unittest.TestCase):
     def test_empty(self):
-        assert transform_triangles([], np.zeros(3), np.eye(3)) == []
+        result = transform_triangles([], np.zeros(3), np.eye(3))
+        self.assertEqual((result.shape, result.dtype), ((0, 3, 3), np.float32))
 
     def test_identity(self):
         tri = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
@@ -278,6 +279,18 @@ class TestIsosurfaceDispatch(unittest.TestCase):
         for tri in result[0]["triangles"]:
             assert len(tri) == 3
 
+    def test_surfaces_without_crossings_keep_the_array_shape(self):
+        surfaces = {method: isosurface([-2.]*3, [2.]*3, .5, [.5, 5.], self._gaussian_box, np.eye(3), 'test', method=method)
+                    for method in ('simple', 'adaptive', 'tiled')}
+        axis = np.linspace(-2, 2, 9, dtype=DTYPE)
+        surfaces['cube'] = cube_isosurface(self._gaussian_box(axis, axis, axis), np.zeros(3), np.eye(3), [.5, 5.])
+        for method, (crossed, empty) in surfaces.items():
+            with self.subTest(method=method):
+                self.assertGreater(len(crossed['triangles']), 0)
+                self.assertEqual(crossed['triangles'].shape[1:], (3, 3))
+                self.assertEqual(empty['triangles'].shape, (0, 3, 3))
+                self.assertEqual((crossed['triangles'].dtype, empty['triangles'].dtype), (np.float32, np.float32))
+
     def test_simple_and_adaptive_same_topology(self):
         """Both methods should produce a closed surface with same topology for a simple blob."""
         p0 = np.array([-2.0, -2.0, -2.0])
@@ -311,6 +324,9 @@ class TestSurfaceNormals(unittest.TestCase):
         surfaces = {method: isosurface([-3]*3, [3]*3, .15, [.3, -.3], field, np.eye(3), 'lobes',
                                        method=method, units_per_angstrom=1.)
                     for method in ('simple', 'adaptive', 'tiled')}
+        for method in ('simple', 'adaptive', 'tiled'):
+            surfaces['left-handed ' + method] = isosurface([-3]*3, [3]*3, .15, [.3, -.3], field, np.diag([1., 1., -1.]),
+                                                           'lobes', method=method, units_per_angstrom=1.)
         surfaces['cube'] = cube_isosurface(grid, np.full(3, -3.), step, [.3, -.3])
         surfaces['left-handed cube'] = cube_isosurface(grid, np.array([-3., -3., 3.]), mirrored, [.3, -.3])
         expected = 4/3*np.pi*(-np.log(.3)/2)**1.5
@@ -363,6 +379,39 @@ class TestIndexedTriangles(unittest.TestCase):
                     np.testing.assert_array_equal(actual[1], faces)
                     self.assertEqual((actual[0].dtype, actual[1].dtype), (np.float32, np.int32))
         self.assertGreater(merged, 100)
+
+    def test_plane_of_equal_heights_compares_only_neighbors(self):
+        # Every vertex of a plane across the sort direction has the same height.
+        normal = surface_geometry._OBLIQUE
+        u = np.cross(normal, [0., 0., 1.])
+        u /= np.linalg.norm(u)
+        n, spacing = 50, .05
+        steps = np.arange(n + 1) * spacing
+        grid = steps[:, None, None]*u + steps[None, :, None]*np.cross(normal, u)
+        a, b, c, d = grid[:-1, :-1], grid[1:, :-1], grid[1:, 1:], grid[:-1, 1:]
+        triangles = np.concatenate([np.stack(t, axis=2).reshape(-1, 3, 3) for t in ((a, b, c), (a, c, d))])
+        # Move some corners by a fraction of the weld distance, so that they have to merge.
+        rng = np.random.default_rng(2)
+        triangles += rng.uniform(-1e-6, 1e-6, triangles.shape) * (rng.random((len(triangles), 3, 1)) < .1)
+        compared = []
+        within = surface_geometry._within
+        def count(points, a, b, tolerance):
+            compared.append(len(a))
+            return within(points, a, b, tolerance)
+        with patch.object(surface_geometry, '_within', count):
+            vertices, faces = index_field_triangles(triangles, spacing)
+        self.assertEqual((len(vertices), len(faces)), ((n + 1)**2, 2*n**2))
+        # Comparing all pairs takes more than three million checks.
+        self.assertTrue(0 < sum(compared) < 50*(n + 1)**2, sum(compared))
+
+    def test_cells_find_every_close_pair(self):
+        rng = np.random.default_rng(3)
+        points = np.concatenate([rng.uniform(-1, 1, (300, 3)), rng.integers(-3, 4, (300, 3))*.2]).astype(DTYPE)
+        points = np.concatenate([points, points + rng.normal(scale=.02, size=points.shape).astype(DTYPE)])
+        separation = np.linalg.norm(points[:, None].astype(float) - points, axis=2)
+        expected = np.argwhere(np.triu(separation <= .05, 1))
+        self.assertGreater(len(expected), 500)
+        np.testing.assert_array_equal(surface_geometry._close_pairs_in_cells(points, .05), expected)
 
     def test_empty_and_fully_collapsed_input(self):
         for triangles in ([], np.empty((0, 3, 3)), np.zeros((4, 3, 3))):

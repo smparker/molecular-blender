@@ -553,6 +553,20 @@ class TestNativeBuffers(unittest.TestCase):
                 np.testing.assert_array_equal(values == 0, window == 0)
                 np.testing.assert_allclose(values, window, rtol=1e-6)
 
+    def test_unsorted_z_drops_every_sample_beyond_the_cutoff(self):
+        # A cutoff of 0.1 makes the discarded values large enough to notice.
+        z = np.array([0., 2., 0., -2., .5, 9., -.5], dtype=np.float32)
+        zero = np.zeros(1, dtype=np.float32)
+        for l in (0, 1):
+            shell = ao_cy.Shell([0., 0., 0.], l, [1.], [1.], 0, thr=.1, denorm=False)
+            ones = np.ones(shell.size, dtype=np.float32)
+            for field in (ao_cy.OrbitalCalculater([shell], ones), ao_cy.DensityCalculater([shell], np.diag(ones), 1.)):
+                for axis in (z, np.sort(z), np.sort(z)[::-1]):
+                    with self.subTest(l=l, field=type(field).__name__, z=axis.tolist()):
+                        expected = [field.value(0., 0., v) for v in axis]
+                        self.assertIn(0., expected)
+                        np.testing.assert_allclose(field.box_values(zero, zero, axis).ravel(), expected, atol=1e-7)
+
     def test_threads_share_a_lattice(self):
         from concurrent.futures import ThreadPoolExecutor
         from molecular_blender.importers import molecule_from_file

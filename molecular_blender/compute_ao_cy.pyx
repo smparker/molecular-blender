@@ -842,10 +842,13 @@ cdef class ShellLattice:
 cdef class OrbitalLattice(ShellLattice):
     """One orbital on a fixed rectilinear grid."""
     cdef DTYPE_t[::1] coeff
+    cdef bint sorted_z
 
     def __cinit__(self, OrbitalCalculater orbital not None, xvals, yvals, zvals):
         self.coeff = orbital._coeff_c
         self.prepare(orbital.shells, orbital.logmxcoeff, xvals, yvals, zvals)
+        steps = np.diff(self.z)
+        self.sorted_z = bool(np.all(steps >= 0) or np.all(steps <= 0))
 
     def block(self, start, stop):
         """Values at the grid points start <= index < stop, indexed [x, y, z]."""
@@ -882,8 +885,7 @@ cdef class OrbitalLattice(ShellLattice):
                     left = sh.cutoff - dx*dx - dy*dy
                     if left <= 0:
                         continue
-                    # Only the ends of a sorted axis lie outside the cutoff. An unsorted
-                    # axis may keep a few negligible points in between.
+                    # Only the ends of a sorted axis lie outside the cutoff.
                     first, last = 0, block.nz
                     while first < last and dz[first]*dz[first] >= left:
                         first += 1
@@ -900,6 +902,9 @@ cdef class OrbitalLattice(ShellLattice):
                         weight = self.xfactors[sh.row+iexp, block.x0+ix] * self.yfactors[sh.row+iexp, block.y0+iy]
                         for iz in range(first, last):
                             radial[iz] += weight * zfactor[iz]
+                    if not self.sorted_z:
+                        for iz in range(first, last):
+                            radial[iz] = radial[iz] if dz[iz]*dz[iz] < left else 0.
                     z_polynomial(sh.l, &self.coeff[sh.start], dx, dy, angular)
                     add_row(sh.l, angular, radial, dz, first, last, target + (ix*block.ny + iy)*block.nz)
 

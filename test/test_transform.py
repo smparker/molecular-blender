@@ -97,7 +97,9 @@ class TestGetSphToCart(unittest.TestCase):
                 with self.subTest(source=source.name, field='density' if index == 0 else index):
                     values = [field.value(*p) for p in samples[:, :3]]
                     np.testing.assert_allclose(values, reference, rtol=2e-6, atol=2e-7)
-                    np.testing.assert_allclose(field.box_values(*axes).ravel(), reference, rtol=2e-6, atol=2e-7)
+                    # The highest virtual orbitals cancel large terms. Their float32 roundoff
+                    # depends on the compiler, and reached 3.4e-7 on Linux.
+                    np.testing.assert_allclose(field.box_values(*axes).ravel(), reference, rtol=2e-6, atol=5e-7)
 
     def test_ethene_pi_orbital_against_orca_cube(self):
         from molecular_blender.importers import molecule_from_molden

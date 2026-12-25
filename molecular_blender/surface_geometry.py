@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 """Index marching-cubes triangles in source-space angstroms."""
+from itertools import product
+
 import numpy as np
 
 # A unit vector whose components have no integer relation, so that different grid
@@ -38,16 +40,45 @@ def _distinct_points(points):
 
 def _close_pairs(points, heights, tolerance):
     """Pairs of rows within the tolerance, for points sorted by height."""
-    pairs = [np.empty((0, 2), dtype=np.intp)]
+    pairs, candidates = [], 0
     # A separation cannot be shorter than its height difference. The margin covers roundoff.
     for offset in range(1, len(points)):
         row = np.flatnonzero(heights[offset:] - heights[:-offset] <= tolerance * 1.001)
         if not len(row):
             break
-        pairs.append(np.column_stack((row, row + offset)))
-    pairs = np.concatenate(pairs)
-    separation = points[pairs[:, 0]].astype(float) - points[pairs[:, 1]]
-    return pairs[np.sum(separation**2, axis=1) <= tolerance**2]
+        candidates += len(row)
+        if candidates > 4 * len(points):
+            return _close_pairs_in_cells(points, tolerance)
+        pairs.append(_within(points, row, row + offset, tolerance))
+    return np.concatenate(pairs) if pairs else np.empty((0, 2), dtype=np.intp)
+
+
+def _close_pairs_in_cells(points, tolerance):
+    """Find the same pairs when many points share a height, as on a plane across _OBLIQUE."""
+    size = 4 * tolerance
+    pairs = [np.empty((0, 2), dtype=np.intp)]
+    # Cell walls can separate a close pair. Shifting them by half a cell along an axis
+    # joins it again, so one of these eight grids holds both points in one cell.
+    for shift in product((0., .5), repeat=3):
+        cells = np.floor(points / size + shift).astype(np.int64).astype(np.uint64)
+        # Overflow is intended: a shared key only selects pairs for the distance check.
+        keys = ((cells[:, 0] * np.uint64(0x9E3779B97F4A7C15) + cells[:, 1]) * np.uint64(0xC2B2AE3D27D4EB4F)
+                + cells[:, 2]) * np.uint64(0x165667B19E3779F9)
+        order = np.argsort(keys)
+        keys = keys[order]
+        for offset in range(1, len(points)):
+            row = np.flatnonzero(keys[offset:] == keys[:-offset])
+            if not len(row):
+                break
+            pairs.append(_within(points, order[row], order[row + offset], tolerance))
+    return np.unique(np.sort(np.concatenate(pairs), axis=1), axis=0)
+
+
+def _within(points, a, b, tolerance):
+    """Keep the pairs of rows whose points lie within the tolerance."""
+    separation = points[a].astype(float) - points[b]
+    close = np.sum(separation**2, axis=1) <= tolerance**2
+    return np.column_stack((a[close], b[close]))
 
 
 def _without_coincident_faces(faces):
