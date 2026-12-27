@@ -23,7 +23,13 @@ def quit_with_parent(directory):
         except OSError:
             return  # Without a readable input there is nothing to watch.
         if (directory / 'request.pkl').is_file():
-            shutil.rmtree(directory, ignore_errors=True)
+            # Once the directory has moved, the main thread cannot add files to it.
+            ended = directory.with_name(directory.name + '-ended')
+            try:
+                directory.rename(ended)
+            except OSError:
+                ended = directory
+            shutil.rmtree(ended, ignore_errors=True)
         os._exit(1)
     threading.Thread(target=wait, daemon=True).start()
 

@@ -43,7 +43,11 @@ class TestSurfaceJobLifetime(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         code = ('import sys, time; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
                 'from molecular_blender.surface_worker import quit_with_parent; '
-                'quit_with_parent(Path(sys.argv[2])); print("ready", flush=True); time.sleep(60)')
+                'folder = Path(sys.argv[2]); quit_with_parent(folder); print("ready", flush=True)\n'
+                # Keep writing, as a worker does that has not finished yet.
+                'for i in range(10**9):\n'
+                '    try: (folder / f"frame-{i % 50}.pkl").write_bytes(b"")\n'
+                '    except OSError: time.sleep(.001)')
         for request in (True, False):
             with self.subTest(request=request), tempfile.TemporaryDirectory() as parent:
                 directory = Path(parent, 'job')
@@ -52,7 +56,8 @@ class TestSurfaceJobLifetime(unittest.TestCase):
                 with subprocess.Popen([sys.executable, '-c', code, str(root), str(directory)],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
                     try:
-                        self.assertEqual(process.stdout.readline().strip(), b'ready')
+                        # Without compiled kernels the add-on first prints a warning.
+                        self.assertIn(b'ready\n', iter(process.stdout.readline, b''))
                         time.sleep(.3)
                         self.assertIsNone(process.poll())
                         process.stdin.close()
@@ -60,7 +65,7 @@ class TestSurfaceJobLifetime(unittest.TestCase):
                     finally:
                         process.kill()
                 # Only a job's own directory is removed.
-                self.assertEqual(directory.exists(), not request)
+                self.assertEqual([path.name for path in Path(parent).iterdir()], [] if request else ['job'])
 
     def test_launch_failure_cleans_temporary_directory(self):
         from tempfile import TemporaryDirectory

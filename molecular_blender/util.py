@@ -38,9 +38,11 @@ def animation_curves(user):
     """
     if user is None or user.action is None:
         return ()
-    slot = getattr(user, 'action_slot', None)
+    if not hasattr(user, 'action_slot'):
+        return user.action.fcurves
+    slot = user.action_slot
     if slot is None:
-        return getattr(user.action, 'fcurves', ())
+        return ()  # Such an action is assigned but does not play.
     for layer in user.action.layers:
         for strip in layer.strips:
             channels = strip.channelbag(slot)

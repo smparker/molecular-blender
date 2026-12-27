@@ -38,6 +38,10 @@ class TestAnimationCurves(unittest.TestCase):
             self.assertEqual(animation.action, action)
             self.assertEqual(paths(animation), {'scale'})
             self.assertFalse(_has_delta_animation(scaled))
+            still.animation_data.nla_tracks.remove(still.animation_data.nla_tracks[0])
+            still.animation_data.action = action
+            still.animation_data.action_slot = None
+            self.assertFalse(paths(still.animation_data) or _has_delta_animation(still))
 
 
 @unittest.skipUnless(bpy, 'requires Blender')
