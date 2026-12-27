@@ -17,7 +17,8 @@ import numpy as np
 def main(archive, version):
     # These are the bundled CPython/NumPy releases in Blender's distribution.
     # Check them in the running application, then load and exercise its exact binaries.
-    expected = {'3.6.7': ((3, 10), '1.23.5'), '4.3.2': ((3, 11), '1.24.3')}
+    expected = {'3.6.7': ((3, 10), '1.23.5'), '4.3.2': ((3, 11), '1.24.3'),
+                '5.2.6': ((3, 13), '2.3.4'), '5.3.1': ((3, 13), '2.3.4')}
     runtime = (sys.version_info[:2], np.__version__)
     print(f'Blender {bpy.app.version_string}, Python {platform.python_version()}, '
           f'NumPy {np.__version__}, {platform.system()} {platform.machine()}', flush=True)

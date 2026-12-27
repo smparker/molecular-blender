@@ -9,6 +9,7 @@ import bpy
 
 from .importers import cube_dataset_labels, file_format, preview_molden_convention
 from .options import MOLDEN_CONVENTION_LABELS
+from .text_files import open_text
 from .turbomole_reader import response_headers
 
 MAX_DATASET_MENU = 256
@@ -28,7 +29,7 @@ def browser_path(operator, context):
 
 
 def _manifest_source(path, first_frame):
-    with open(path) as stream:
+    with open_text(path) as stream:
         entries = json.load(stream)['molecules']
     first = entries[0 if len(entries) == 1 else first_frame]
     if 'linear_combination' in first:

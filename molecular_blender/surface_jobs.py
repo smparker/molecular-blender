@@ -2,7 +2,8 @@
 
 The private temporary directory holds trusted parent/child pickle messages. The
 child uses the same Blender executable (and thus Python/NumPy ABI) as the parent.
-Terminating the process interrupts even a compiled numerical loop.
+Terminating the process interrupts even a compiled numerical loop. The child
+also watches its standard input, which ends if Blender crashes.
 """
 import atexit
 from dataclasses import dataclass
@@ -75,7 +76,7 @@ class SurfaceJob:
                 '--threads', '1', '--python-exit-code', '1', '--python',
                 str(Path(__file__).with_name('surface_worker.py')),
                 '--', str(self.directory),
-            ], stdout=self._log, stderr=subprocess.STDOUT)
+            ], stdin=subprocess.PIPE, stdout=self._log, stderr=subprocess.STDOUT)
             _jobs.add(self)
         except BaseException:
             self.close()
@@ -112,7 +113,7 @@ class SurfaceJob:
         error_path = self.directory / 'error.txt'
         if error_path.exists():
             logging.getLogger(__package__).error("%s", (self.directory / "worker.log").read_text(errors="replace"))
-            raise RuntimeError(error_path.read_text())
+            raise RuntimeError(error_path.read_text(encoding='utf-8'))
         if self.process is None or self.process.returncode != 0:
             log = (self.directory / 'worker.log').read_text(errors='replace')
             raise RuntimeError('Surface worker failed: ' + log[-2000:])
@@ -134,6 +135,8 @@ class SurfaceJob:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+        if self.process is not None and self.process.stdin is not None:
+            self.process.stdin.close()
         if self._log is not None:
             self._log.close()
             self._log = None

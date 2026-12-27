@@ -4,9 +4,7 @@ __all__ = ["iterRelativeAddonFiles", "iterRelativeExportCFiles"]
 
 def iterRelativeAddonFiles(basepath):
     for root, dirs, files in os.walk(basepath, topdown = True):
-        for directory in dirs:
-            if isAddonDirectoryIgnored(directory):
-                dirs.remove(directory)
+        dirs[:] = [name for name in dirs if not isAddonDirectoryIgnored(name)]
         for filename in files:
             if not isAddonFileIgnored(filename):
                 fullpath = os.path.join(root, filename)
@@ -14,9 +12,7 @@ def iterRelativeAddonFiles(basepath):
 
 def iterRelativeExportCFiles(basepath):
     for root, dirs, files in os.walk(basepath, topdown = True):
-        for directory in dirs:
-            if isAddonDirectoryIgnored(directory):
-                dirs.remove(directory)
+        dirs[:] = [name for name in dirs if not isAddonDirectoryIgnored(name)]
         for filename in files:
             if not isExportCFileIgnored(filename):
                 fullpath = os.path.join(root, filename)

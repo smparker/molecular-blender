@@ -182,6 +182,7 @@ The easiest way to install Molecular Blender in Blender is using the pre-built a
 | --- | --- | --- | --- |
 | 3.6.7 | 3.10 (3.10.13 on Apple Silicon) | 1.23.5 | Linux x64, Apple Silicon, Windows x64 |
 | 4.3.2 | 3.11 (3.11.9 on Apple Silicon) | 1.24.3 | Linux x64, Apple Silicon, Windows x64 |
+| 5.2.6 LTS | 3.13 (3.13.13 on Apple Silicon) | 2.3.4 | Linux x64, Apple Silicon, Windows x64 |
 
 ¹ Blender selects extensions by Python ABI and CPU architecture. Each release check
 prints the actual interpreter, verifies its ABI and NumPy version, installs the ZIP

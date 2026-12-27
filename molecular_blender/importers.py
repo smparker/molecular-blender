@@ -37,6 +37,7 @@ from .esp import add_resampled_cube
 from .util import stopwatch
 from .periodictable import elements, symbols
 from .constants import bohr2ang
+from .text_files import open_text
 from .transform import transform_sph_to_cart
 from .turbomole_reader import read_turbomole_polarizability
 
@@ -87,7 +88,7 @@ class Reader(object):
 
     def __enter__(self):
         """Call upon entrance to a with-as clause"""
-        self.f = open(self.filename, "r")
+        self.f = open_text(self.filename)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -337,7 +338,7 @@ def convention_from_title(lines):
 
 def preview_molden_convention(path):
     """Inspect only the preamble in the file browser. Later titles resolve on import."""
-    with open(path) as stream:
+    with open_text(path) as stream:
         for line in islice(stream, 80):
             if TITLE_RE.match(line):
                 return convention_from_title(stream)
@@ -967,7 +968,7 @@ def _linear_combination(entry, directory, options):
 
 def molecule_from_json(filename, options, *, single_combination=False):
     """Read one structure per manifest entry, with zero-based timeline indices."""
-    with open(filename) as source:
+    with open_text(filename) as source:
         try:
             data = json.load(source)
         except json.JSONDecodeError as exc:
