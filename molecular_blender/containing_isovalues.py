@@ -52,7 +52,8 @@ def _prepare(values, field, dV, square, total=None):
         return fractions, amplitudes, weights / weights.sum(dtype=np.float64), 0.
     if not np.isfinite(total) or total <= 0:
         raise ValueError('The known integral must be finite and positive')
-    weights = weights * (maximum**2 if square else maximum) * dV / total
+    # These factors can be extreme on their own even where their product is not.
+    weights = weights * np.exp((2 if square else 1) * np.log(maximum) + np.log(dV) - np.log(total))
     return fractions, amplitudes, weights, 1. - weights.sum(dtype=np.float64)
 
 
@@ -149,7 +150,8 @@ def isovalue_containing_proportion_binary(values, volume_data_sh, dV, square=Tru
             out.append(float(np.copysign(minimum, fraction)))
             continue
         low, high = minimum, outside
-        best, best_mass = (minimum, 1.) if target >= .5 else (outside, unsampled)
+        # Start from the closer endpoint, or the larger mass when equally close.
+        best, best_mass = min((minimum, 1.), (outside, unsampled), key=lambda end: abs(end[1] - target))
         best_error = abs(best_mass - target)
         for _ in range(max_iterations):
             threshold = low / 2 + high / 2

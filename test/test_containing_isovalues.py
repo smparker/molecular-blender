@@ -148,6 +148,19 @@ class TestKnownIntegral(unittest.TestCase):
                     shares = [data[data >= abs(level)].sum() * dV / total for level in levels]
                     np.testing.assert_allclose(shares, [.5, .9], atol=.005)
 
+    def test_extreme_scales_and_single_samples(self):
+        for method in ('binary', 'sorted'):
+            for scale in (1e-200, 1., 1e200):
+                for square, total in ((True, 5. * scale), (False, 3.)):
+                    with self.subTest(method=method, scale=scale, square=square):
+                        level, = isovalue_containing_proportion([.75], np.array([1., 2.]) * scale, 1 / scale,
+                                                                square=square, method=method, total=total)
+                        self.assertGreater(level, scale)
+                        self.assertLessEqual(level, 2 * scale)
+            # Twice the known integral in one sample is closer than nothing at all.
+            self.assertEqual(isovalue_containing_proportion([.25], np.array([2.]), 1., square=False,
+                                                            method=method, total=1.), [2.])
+
     def test_endpoints_and_invalid_integrals(self):
         field = np.array([0., 1., -2., 3.])
         for method in ('binary', 'sorted'):
