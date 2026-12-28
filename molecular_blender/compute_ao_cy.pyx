@@ -32,7 +32,7 @@ import numpy as np
 cimport numpy as np
 
 from numpy cimport ndarray
-from libc.math cimport sqrt, exp, fabs, ceil
+from libc.math cimport sqrt, exp, fabs
 from libcpp.vector cimport vector
 
 DTYPE = np.float32
@@ -45,7 +45,7 @@ _DENSITY_WORKSPACE_BYTES = 4 * 1024**2
 
 from .constants import ang2bohr
 from .compute_ao_py import density_shell_weights, shell_screening_parameters
-from .containing_isovalues import isovalue_containing_proportion
+from .containing_isovalues import evaluator_isovalues
 
 molden_shorder = [[""],
            ["x", "y", "z"],
@@ -725,19 +725,8 @@ cdef class OrbitalCalculater:
         """Prepare this orbital for evaluation in blocks of one rectilinear grid."""
         return OrbitalLattice(self, xvals, yvals, zvals)
 
-    def isovalue_containing_proportion(self, values=[0.90], resolution=0.2*ang2bohr, box=None):
-        if box is None:
-            p0, p1 = self.bounding_box(1e-4)
-        else:
-            p0, p1 = box
-
-        npoints = [ int(math.ceil((b - a)/resolution)) for a, b in zip(p0, p1) ]
-
-        xvals, yvals, zvals = [ np.linspace(a, b, num=n, endpoint=True, dtype=DTYPE) for a, b, n in zip(p0, p1, npoints) ]
-        dV = (xvals[1] - xvals[0]) * (yvals[1] - yvals[0]) * (zvals[1] - zvals[0])
-        boxvalues = self.box_values(xvals, yvals, zvals).reshape(-1)
-
-        return isovalue_containing_proportion(values, boxvalues, dV)
+    def isovalue_containing_proportion(self, values=(0.90,), resolution=0.2*ang2bohr, box=None):
+        return evaluator_isovalues(self, values, resolution, box, threshold=1e-4, square=True)
 
 ctypedef struct LatticeShell:
     float X, Y, Z
@@ -1069,15 +1058,20 @@ cdef void add_products(const DTYPE_t* left, const DTYPE_t* right, Py_ssize_t row
 
 
 cdef class DensityCalculater:
-    """Computes value of densities at real space points"""
+    """Computes value of densities at real space points
+
+    Give the integral when it is known and the density has one sign, so that
+    enclosed fractions do not depend on sampling the peaks at the nuclei.
+    """
 
     cdef:
         tuple shells
         np.ndarray density
         public double nelec
+        public object integral
         np.ndarray logmxorb
 
-    def __init__(self, list shells, np.ndarray[DTYPE_t, ndim=2] density, double nelec):
+    def __init__(self, list shells, np.ndarray[DTYPE_t, ndim=2] density, double nelec, integral=None):
         if density is None or density.shape[0] != density.shape[1]:
             raise ValueError("Expected a square AO density matrix")
         if not np.isfinite(density).all():
@@ -1085,6 +1079,7 @@ cdef class DensityCalculater:
         self.shells = checked_shells(shells, density.shape[0])
         self.density = density.copy(order="C")
         self.nelec = nelec
+        self.integral = integral
         weights = density_shell_weights(self.shells, self.density)
         self.logmxorb = np.log(np.maximum(weights, 1.e-30)).astype(DTYPE)
 
@@ -1178,23 +1173,5 @@ cdef class DensityCalculater:
         """Prepare this density for evaluation in blocks of one rectilinear grid."""
         return DensityLattice(self, xvals, yvals, zvals)
 
-    def isovalue_containing_proportion(self, list values=[0.90], DTYPE_t resolution=0.2*ang2bohr, tuple box=None):
-        cdef:
-            list p0, p1, npoints
-            np.ndarray[DTYPE_t, ndim=1] xvals, yvals, zvals
-            DTYPE_t dV
-            np.ndarray boxvalues
-
-        if box is None:
-            p0, p1 = self.bounding_box(1e-7)
-        else:
-            p0, p1 = box
-
-        npoints = [int(ceil((b - a)/resolution)) for a, b in zip(p0, p1)]
-
-        xvals, yvals, zvals = [np.linspace(a, b, num=n, endpoint=True, dtype=DTYPE)
-                              for a, b, n in zip(p0, p1, npoints)]
-        dV = (xvals[1] - xvals[0]) * (yvals[1] - yvals[0]) * (zvals[1] - zvals[0])
-        boxvalues = self.box_values(xvals, yvals, zvals).reshape(-1)
-
-        return isovalue_containing_proportion(values, boxvalues, dV, square=False)
+    def isovalue_containing_proportion(self, values=(0.90,), resolution=0.2*ang2bohr, box=None):
+        return evaluator_isovalues(self, values, resolution, box, threshold=1e-7, square=False, total=self.integral or None)

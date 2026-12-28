@@ -26,7 +26,7 @@
 import numpy as np
 import math
 from .constants import ang2bohr
-from .containing_isovalues import isovalue_containing_proportion
+from .containing_isovalues import evaluator_isovalues
 
 
 def gamma2n(i):
@@ -263,7 +263,7 @@ class MOData:
         """Returns DensityCalculater for the electronic density"""
         rho = np.einsum("pu,p,pv->uv", self.coeff, self.occupations, self.coeff)
         nelec = np.sum(self.occupations)
-        return DensityCalculater(self.shells, rho, nelec)
+        return DensityCalculater(self.shells, rho, nelec, integral=nelec)
 
     @classmethod
     def from_dict(cls, geo):
@@ -344,19 +344,8 @@ class OrbitalCalculater(object):
     def box_values(self, xvals, yvals, zvals):
         return _grid_from_planes(self.plane_values, xvals, yvals, zvals)
 
-    def isovalue_containing_proportion(self, values=[0.90], resolution=0.2*ang2bohr, box=None):
-        if box is None:
-            p0, p1 = self.bounding_box(1e-4)
-        else:
-            p0, p1 = box
-
-        npoints = [ int(math.ceil((b - a)/resolution)) for a, b in zip(p0, p1) ]
-
-        xvals, yvals, zvals = [ np.linspace(a, b, num=n, endpoint=True ) for a, b, n in zip(p0, p1, npoints) ]
-        dV = (xvals[1] - xvals[0]) * (yvals[1] - yvals[0]) * (zvals[1] - zvals[0])
-        boxvalues = self.box_values(xvals, yvals, zvals).reshape(-1)
-
-        return isovalue_containing_proportion(values, boxvalues, dV)
+    def isovalue_containing_proportion(self, values=(0.90,), resolution=0.2*ang2bohr, box=None):
+        return evaluator_isovalues(self, values, resolution, box, threshold=1e-4, square=True)
 
 
 def density_shell_weights(shells, density):
@@ -367,12 +356,17 @@ def density_shell_weights(shells, density):
 
 
 class DensityCalculater(object):
-    """Computes value of densities at real space points"""
+    """Computes value of densities at real space points
 
-    def __init__(self, shells, density, nelec):
+    Give the integral when it is known and the density has one sign, so that
+    enclosed fractions do not depend on sampling the peaks at the nuclei.
+    """
+
+    def __init__(self, shells, density, nelec, integral=None):
         self.shells = shells
         self.density = density
         self.nelec = nelec
+        self.integral = integral
         self.nao = density.shape[0]
 
         self.shellmxorb = density_shell_weights(shells, density)
@@ -428,16 +422,5 @@ class DensityCalculater(object):
     def box_values(self, xvals, yvals, zvals):
         return _grid_from_planes(self.plane_values, xvals, yvals, zvals)
 
-    def isovalue_containing_proportion(self, values=[0.90], resolution=0.2*ang2bohr, box=None):
-        if box is None:
-            p0, p1 = self.bounding_box(1e-7)
-        else:
-            p0, p1 = box
-
-        npoints = [ int(math.ceil((b - a)/resolution)) for a, b in zip(p0, p1) ]
-
-        xvals, yvals, zvals = [ np.linspace(a, b, num=n, endpoint=True ) for a, b, n in zip(p0, p1, npoints) ]
-        dV = (xvals[1] - xvals[0]) * (yvals[1] - yvals[0]) * (zvals[1] - zvals[0])
-        boxvalues = self.box_values(xvals, yvals, zvals).reshape(-1)
-
-        return isovalue_containing_proportion(values, boxvalues, dV, square=False)
+    def isovalue_containing_proportion(self, values=(0.90,), resolution=0.2*ang2bohr, box=None):
+        return evaluator_isovalues(self, values, resolution, box, threshold=1e-7, square=False, total=self.integral or None)

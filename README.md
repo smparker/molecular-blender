@@ -305,6 +305,11 @@ grids can only approximate intermediate fractions. The numerical helper's
 `square=True` integrates orbital squared amplitude; `square=False` integrates
 absolute density or signed-field magnitude.
 
+For total, alpha and beta densities from Molden files, the occupations give the
+exact number of electrons. The level is set so that the right number lies
+outside the surface, where the density is smooth enough to sample well. Levels
+that enclose little more than the atomic cores remain approximate.
+
 Orbital requests use positive one-based indices or HOMO-relative offsets
 (`0` means HOMO, `-1` means the preceding orbital); invalid indices raise an
 error. Occupations must be finite and within `[0, 2]`. Missing spin labels allow
