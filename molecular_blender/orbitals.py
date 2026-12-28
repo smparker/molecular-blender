@@ -228,7 +228,9 @@ class MOData:
     def get_density(self, densityname='density'):
         """Return a Bohr-coordinate evaluator for the requested AO density matrix."""
         matrix, population = self.density_matrix(densityname)
-        return DensityCalculator(self.shells, matrix, population)
+        # Spin and response densities change sign, so their magnitudes have no known integral.
+        integral = population if densityname in ('density', 'alpha', 'beta') else None
+        return DensityCalculator(self.shells, matrix, population, integral=integral)
 
     def scalar_field(self, selection, spin=None, *, flip_phase=False):
         """Resolve a named density or MO to an angstrom-coordinate ScalarField."""

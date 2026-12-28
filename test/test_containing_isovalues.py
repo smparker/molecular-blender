@@ -124,3 +124,36 @@ class TestContainmentEdgeCases(unittest.TestCase):
                     self.assertTrue(np.isfinite(result).all())
             single = isovalue_containing_proportion([.5, 1.], np.array([2.]), 1., method=method)
             self.assertEqual(single, [2., 2.])
+
+
+class TestKnownIntegral(unittest.TestCase):
+    def test_threshold_ignores_errors_in_the_samples_above_it(self):
+        data, dV = _make_gaussian_grid()
+        data = data.astype(np.float64)
+        total = data.sum() * dV
+        for method in ('binary', 'sorted'):
+            exact = isovalue_containing_proportion([.5, -.9], data, dV, square=False, method=method)
+            measured = isovalue_containing_proportion([.5, -.9], data, dV, square=False, method=method, total=total)
+            np.testing.assert_allclose(measured, exact, rtol=1e-12)
+            for peak in (0., 1.5, 40.):
+                # The grid counts too little or too much of the peak.
+                field = data.copy()
+                field[data > .8 * data.max()] *= peak
+                with self.subTest(method=method, peak=peak):
+                    levels = isovalue_containing_proportion([.5, -.9], field, dV, square=False,
+                                                            method=method, total=total)
+                    self.assertLess(levels[1], 0)
+                    shares = [data[data >= abs(level)].sum() * dV / total for level in levels]
+                    np.testing.assert_allclose(shares, [.5, .9], atol=.005)
+
+    def test_endpoints_and_invalid_integrals(self):
+        field = np.array([0., 1., -2., 3.])
+        for method in ('binary', 'sorted'):
+            for total in (3., 6., 60.):
+                none, everything = isovalue_containing_proportion([0., 1.], field, 1., square=False,
+                                                                  method=method, total=total)
+                self.assertGreater(none, 3.)
+                self.assertEqual(everything, 1.)
+            for total in (0., -1., float('nan'), float('inf')):
+                with self.subTest(method=method, total=total), self.assertRaises(ValueError):
+                    isovalue_containing_proportion([.5], field, 1., square=False, method=method, total=total)

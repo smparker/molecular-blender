@@ -1,5 +1,6 @@
 """Tests for compute_ao implementations (pure Python and Cython)"""
 
+import math
 import os
 import unittest
 import numpy as np
@@ -358,6 +359,71 @@ class TestDensityCalculater(unittest.TestCase):
         xy = np.linspace(-5, 5, 8, dtype=np.float32)
         plane = self.density.plane_values(xy, xy, 0.0)
         assert plane.shape == (8, 8)
+
+
+class TestContainmentSampling(unittest.TestCase):
+    backends = (ao_py, ao_cy) if HAS_CYTHON_AO else (ao_py,)
+    exponents, populations = (40., .25), (2., 4.)  # a sharp core inside a diffuse valence shell
+
+    def atom(self, backend, integral=None):
+        shells = [backend.Shell(np.zeros(3, dtype=np.float32), 0, np.array([exponent], dtype=np.float32),
+                                np.ones(1, dtype=np.float32), i) for i, exponent in enumerate(self.exponents)]
+        return backend.DensityCalculater(shells, np.diag(self.populations).astype(np.float32), 6., integral=integral)
+
+    def enclosed(self, isovalue):
+        """Exact share of the electrons above the isovalue of this spherical density."""
+        shells = [(n, 2 * a) for n, a in zip(self.populations, self.exponents)]
+        inner, outer = 0., 20.
+        for _ in range(60):
+            r = (inner + outer) / 2
+            density = sum(n * (b / math.pi)**1.5 * math.exp(-b * r * r) for n, b in shells)
+            inner, outer = (r, outer) if density > isovalue else (inner, r)
+        return sum(n * (math.erf(math.sqrt(b) * r) - 2 * r * math.sqrt(b / math.pi) * math.exp(-b * r * r))
+                   for n, b in shells) / 6.
+
+    def test_known_integral_encloses_the_requested_share_at_any_spacing(self):
+        fractions = [.5, .75, .9]
+        for backend in self.backends:
+            errors = {None: [], 6.: []}
+            for integral, seen in errors.items():
+                density = self.atom(backend, integral)
+                for spacing in (.17, .18, .19, .20, .21, .22):
+                    levels = density.isovalue_containing_proportion(fractions, resolution=spacing * ang2bohr)
+                    seen.append(max(abs(self.enclosed(v) - f) for v, f in zip(levels, fractions)))
+            with self.subTest(backend=backend.__name__):
+                self.assertLess(max(errors[6.]), .04)
+                self.assertGreater(max(errors[None]), .4)
+
+    def test_box_fractions_refer_to_the_box(self):
+        box = ([-1.] * 3, [1.] * 3)
+        for backend in self.backends:
+            with self.subTest(backend=backend.__name__):
+                known, unknown = (self.atom(backend, integral).isovalue_containing_proportion([.5], box=box)
+                                  for integral in (6., None))
+                self.assertEqual(known, unknown)
+
+    def test_inputs(self):
+        corners = [[-3.] * 3, [3.] * 3]
+        for backend in self.backends:
+            density = self.atom(backend, 6.)
+            shell = backend.Shell(np.zeros(3, dtype=np.float32), 0, np.ones(1, dtype=np.float32),
+                                  np.ones(1, dtype=np.float32), 0)
+            for field in (density, backend.OrbitalCalculater([shell], np.ones(1, dtype=np.float32))):
+                with self.subTest(backend=backend.__name__, field=type(field).__name__):
+                    expected = field.isovalue_containing_proportion([.5, -.9], box=corners)
+                    for values in ((.5, -.9), np.array([.5, -.9])):
+                        for box in (tuple(corners), tuple(map(tuple, corners)), np.array(corners),
+                                    tuple(map(np.array, corners))):
+                            self.assertEqual(field.isovalue_containing_proportion(values, box=box), expected)
+                    # One step along every axis samples the middle of the box.
+                    level, = field.isovalue_containing_proportion([.5], box=corners, resolution=10.)
+                    self.assertAlmostEqual(level / field.value(0., 0., 0.), 1., places=5)
+                    for box in (corners[::-1], [[0.] * 3] * 2, [[0.] * 2, [1.] * 2], corners[:1], [[np.nan] * 3, [3.] * 3], 3.):
+                        with self.assertRaises(ValueError):
+                            field.isovalue_containing_proportion([.5], box=box)
+                    for resolution in (0., -1., float('nan')):
+                        with self.assertRaises(ValueError):
+                            field.isovalue_containing_proportion([.5], resolution=resolution)
 
 
 def diffuse_fields(backend):

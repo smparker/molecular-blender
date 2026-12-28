@@ -141,6 +141,12 @@ class TestMODataSpinDensities(unittest.TestCase):
             alpha_box + beta_box, total_box, atol=1e-4
         )
 
+    def test_only_densities_of_one_sign_have_a_known_integral(self):
+        self.modata.densities['response 1'] = np.eye(len(self.modata.coeff[0]), dtype=np.float32)
+        for name, integral in (('density', 10.), ('alpha', 5.), ('beta', 5.), ('spin', None), ('response 1', None)):
+            with self.subTest(name=name):
+                self.assertEqual(self.modata.get_density(name).integral, integral)
+
     def test_spin_density_is_alpha_minus_beta_on_grid(self):
         """Spin density = alpha - beta at every grid point."""
         alpha = self.modata.get_density("alpha")
