@@ -129,7 +129,7 @@ class TestContainmentEdgeCases(unittest.TestCase):
 class TestKnownIntegral(unittest.TestCase):
     def test_threshold_ignores_errors_in_the_samples_above_it(self):
         # Off center, no samples share a value, so a level can enclose nearly any share.
-        axes = [np.linspace(-5, 5, 30) + shift for shift in (.031, .073, .127)]
+        axes = [np.linspace(-5, 5, 30) + shift for shift in (.0312, .0731, .1277)]
         data = np.exp(-sum(x**2 for x in np.meshgrid(*axes, indexing='ij')) / 2)
         dV = (10 / 29)**3
         total = data.sum() * dV
